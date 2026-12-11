@@ -20,12 +20,12 @@
    - **Tier 3 (Persistent Lockstep Streaming GLL):** Immutable `ParseState` values (`s.feed(a)` and `s.feed(b)` share structure without copying), cycle-safe reverse-propagated `expected()`, enclosing `ErrorContext[]`, bug-free two-phase Leo unfolding + spine-trie reconstruction, and opt-in **Lossless Red-Green CSTs** (`parseCst` / `parseRecoveringCst`, guaranteed `cst.toBytes() === input` byte-for-byte).
 5. **A\* + CPCT+ Error Recovery:** Compile-time Knuth shortest-derivation tables power **zero-search exact EOF completion** (closing 50+ unclosed delimiters in $O(k)$) and bucketed A\* + CPCT+ forward-ranking recovery (`(Insert=2, Delete=2, Replace=3, Shift=0)`, `avoidInsert`, `FOLLOW`/bracket sync fallback).
 6. **Certified OpenAI-Upstream Lark Serializer & 4-Tier `typecomb/hadal` Extraction:**
-   - `compiled.toLark(entry)` emits **100% OpenAI-upstream / `llguidance`-compatible Lark** (portable across both OpenAI `/v1/responses` and `hadal`) with exact precedence/`notFollowedBy` expansion, normalized `CharClass` regex emission, and **3-theorem static lexical equivalence certification** (`& ~(...)` priority subtraction, DFA token-gluing detection + automatic universal-separator `WS+`, and rollback-hazard checking).
+   - `compiled.toLark(entry)` supports two explicit dialects — `"openai-lark"` (100% OpenAI-upstream `/v1/responses` `syntax: "lark"`, plain UTF-8 text) and `"hadal-lark"` (`syntax: "hadal-lark"`, self-contained binary `"HDT1"` format with zero custom HTTP headers) — emitting identical portable Lark grammar syntax with exact precedence/`notFollowedBy` expansion, normalized `CharClass` regex emission, and **3-theorem static lexical equivalence certification** (`& ~(...)` priority subtraction, DFA token-gluing detection + automatic universal-separator `WS+`, and rollback-hazard checking).
    - `typecomb/hadal` provides four sound constrained-decoding extraction tiers:
-     - **Tier 0A (`decodeConstrainedText`):** $O(1)$ zero-parse branded `ConstrainedText`.
+     - **Tier 0A (`decodeConstrainedText`):** $O(1)$ zero-parse branded `ConstrainedText` (for `"openai-lark"`).
      - **Tier 0B (`decodeJsonTrusted`):** Zero-GLL, zero-lexer native V8 `JSON.parse` bypass via `json.*` schemas.
-     - **Tier 0C (`decodeFromTape` / `compiled.evalTape`):** Zero client lexing & zero client parsing for **arbitrary custom ASTs** via `hadal`'s opt-in post-EOS `"HDT1"` Derivation Tape (`X-Hadal-Derivation: 1`).
-     - **Tier 1 (`decodeTrusted`):** Certified zero-SPPF ~10–50 µs fast-path fallback for hosted OpenAI `/v1/responses`.
+     - **Tier 0C (`decodeFromTape` / `compiled.evalTape`):** Zero client lexing & zero client parsing for **arbitrary custom ASTs** via `"hadal-lark"`'s self-contained binary `"HDT1"` tape directly in `custom_tool_call.input` (48-byte header + events + embedded UTF-8 source bytes; zero custom HTTP headers).
+     - **Tier 1 (`decodeTrusted`):** Certified zero-SPPF ~10–50 µs fast-path decoder for hosted OpenAI `"openai-lark"` responses.
 
 ---
 
@@ -33,7 +33,7 @@
 
 ```ts
 import { alt, branches, compile, grammar, prec, sepBy, seq, tokens } from "typecomb"
-import { decodeFromTape, HADAL_DERIVATION_HEADERS, toCustomTool } from "typecomb/hadal"
+import { decodeFromTape, toCustomTool } from "typecomb/hadal"
 
 const T = tokens({
 	Num: { pattern: /[0-9]+/u, display: "number", avoidInsert: true },
@@ -96,12 +96,12 @@ const Calc = compile(
 const DetCalc = Calc.certifyDeterministic("expr")!
 const res = DetCalc.parse(new TextEncoder().encode("-2^2 + f(1, 2)!"))
 
-// 2. Certified OpenAI/hadal Lark grammar + zero-parse HDT1 Derivation Tape extraction:
-const lark = Calc.toLark("expr", { dialect: "hadal" })
+// 2. Certified hadal-lark grammar + zero-parse binary HDT1 Derivation Tape extraction:
+const lark = Calc.toLark("expr", { dialect: "hadal-lark" })
 if (lark._tag === "Ok") {
 	const tool = toCustomTool("calc", "Emit an arithmetic expression", lark.artifact)
-	// Send `tool` with `HADAL_DERIVATION_HEADERS` to hadal POST /v1/responses, then:
-	// const decoded = decodeFromTape(Calc, lark.artifact, "calc", response, tapeHeader)
+	// Send `tool` (`syntax: "hadal-lark"`, zero custom headers) to hadal POST /v1/responses, then:
+	// const decoded = decodeFromTape(Calc, lark.artifact, "calc", response)
 }
 ```
 

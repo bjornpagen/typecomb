@@ -4,7 +4,6 @@ import {
 	decodeFromTape,
 	decodeJsonTrusted,
 	decodeTrusted,
-	HADAL_DERIVATION_HEADERS,
 	type HadalResponseLike,
 	toCustomTool,
 	toJsonSchemaFormat
@@ -166,41 +165,52 @@ describe("Public API end-to-end integration (typecomb + typecomb/hadal)", () => 
 		})
 		expect(s1.result._tag).toBe("Parsed")
 
-		// Certified Lark + OpenAI tool + hadal Tier 0A / 0C / 1 extraction
-		const larkRes = Calc.toLark("expr", { dialect: "hadal" })
-		expect(larkRes._tag).toBe("Ok")
-		if (larkRes._tag !== "Ok") return
-		expect(larkRes.artifact.guarantees.certifiedExact).toBe(true)
+		// Certified Lark + OpenAI (`openai-lark` -> `syntax: "lark"`) and Hadal (`hadal-lark` -> `syntax: "hadal-lark"`)
+		const openaiLarkRes = Calc.toLark("expr", { dialect: "openai-lark" })
+		expect(openaiLarkRes._tag).toBe("Ok")
+		if (openaiLarkRes._tag !== "Ok") return
+		expect(openaiLarkRes.artifact.guarantees.certifiedExact).toBe(true)
 
-		const tool = toCustomTool("calc", "Evaluate arithmetic expression", larkRes.artifact)
-		expect(tool.format.syntax).toBe("lark")
-		expect(HADAL_DERIVATION_HEADERS["X-Hadal-Derivation"]).toBe("1")
+		const openaiTool = toCustomTool(
+			"calc",
+			"Evaluate arithmetic expression",
+			openaiLarkRes.artifact
+		)
+		expect(openaiTool.format.syntax).toBe("lark")
 
-		const mockResp: HadalResponseLike = {
+		const mockOpenAiResp: HadalResponseLike = {
 			status: "completed",
 			output: [{ type: "custom_tool_call", call_id: "c1", name: "calc", input: exprStr }]
 		}
 
-		// Tier 0A zero-parse text
-		const t0a = decodeConstrainedText(larkRes.artifact, "calc", mockResp)
+		// Tier 0A zero-parse text (openai-lark)
+		const t0a = decodeConstrainedText(openaiLarkRes.artifact, "calc", mockOpenAiResp)
 		expect(t0a._tag).toBe("Ok")
 		if (t0a._tag === "Ok") {
 			expect(t0a.tier).toBe("zero-parse-text")
 			expect(t0a.value).toBe(exprStr)
 		}
 
-		// Tier 1 fast-path decode
-		const t1 = decodeTrusted(Calc, larkRes.artifact, "calc", mockResp)
+		// Tier 1 fast-path decode (openai-lark)
+		const t1 = decodeTrusted(Calc, openaiLarkRes.artifact, "calc", mockOpenAiResp)
 		expect(t1._tag).toBe("Ok")
 		if (t1._tag === "Ok") {
 			expect(t1.tier).toBe("fast-ll1-pratt")
 			expect(t1.value).toEqual(expectedAst)
 		}
 
-		// Tier 0C live hadal HDT1 zero-parse tape
+		// Tier 0C live hadal self-contained HDT1 zero-parse tape (`hadal-lark`, binary-only in custom_tool_call.input)
+		const hadalLarkRes = Calc.toLark("expr", { dialect: "hadal-lark" })
+		expect(hadalLarkRes._tag).toBe("Ok")
+		if (hadalLarkRes._tag !== "Ok") return
+		expect(hadalLarkRes.artifact.guarantees.certifiedExact).toBe(true)
+		expect(
+			toCustomTool("calc", "Evaluate arithmetic expression", hadalLarkRes.artifact).format.syntax
+		).toBe("hadal-lark")
+
 		if (oracle !== null) {
 			const res = await oracle.query({
-				lark: larkRes.artifact.grammar,
+				lark: hadalLarkRes.artifact.grammar,
 				inputs: [exprStr],
 				tape: true
 			})
@@ -208,7 +218,11 @@ describe("Public API end-to-end integration (typecomb + typecomb/hadal)", () => 
 			if (res.compiled) {
 				const tapeB64 = res.results[0]?.tapeBase64
 				expect(tapeB64).toBeDefined()
-				const t0c = decodeFromTape(Calc, larkRes.artifact, "calc", mockResp, tapeB64)
+				const mockHadalResp: HadalResponseLike = {
+					status: "completed",
+					output: [{ type: "custom_tool_call", call_id: "c1", name: "calc", input: tapeB64 ?? "" }]
+				}
+				const t0c = decodeFromTape(Calc, hadalLarkRes.artifact, "calc", mockHadalResp)
 				expect(t0c._tag).toBe("Ok")
 				if (t0c._tag === "Ok") {
 					expect(t0c.tier).toBe("zero-parse-tape")

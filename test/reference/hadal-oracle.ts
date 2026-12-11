@@ -45,16 +45,17 @@ export interface DecodedHdt1Tape {
 	readonly unambiguous: boolean
 	readonly sha256Hex: string
 	readonly eventCount: number
-	/** Raw 4-word event stream (`eventCount * 4` u32s) suitable for `evalTape()`. */
-	readonly events: Uint32Array
-	/** Full header + events `Uint32Array` (`11 + eventCount * 4` u32s). */
-	readonly fullWords: Uint32Array
+	readonly textByteLen: number
+	/** Embedded UTF-8 source text carried at the tail of the self-contained HDT1 tape. */
+	readonly text: string
+	/** Complete self-contained HDT1 bytes (`48 + eventCount * 16 + textByteLen`) suitable for `evalTape()`. */
+	readonly tapeBytes: Uint8Array
 }
 
-const HDT1_HEADER_BYTES = 44
+const HDT1_HEADER_BYTES = 48
 const HDT1_RECORD_BYTES = 16
 
-/** Decodes a base64 `"HDT1"` Derivation Tape returned by `hadal` into header metadata + raw event words. */
+/** Decodes a base64 self-contained `"HDT1"` Derivation Tape returned by `hadal`. */
 export function decodeHdt1Base64(tapeBase64: string): DecodedHdt1Tape {
 	const buf = Buffer.from(tapeBase64, "base64")
 	if (buf.length < HDT1_HEADER_BYTES) {
@@ -68,22 +69,15 @@ export function decodeHdt1Base64(tapeBase64: string): DecodedHdt1Tape {
 	const flags = view.getUint32(4, true)
 	const sha256Hex = buf.subarray(8, 40).toString("hex")
 	const eventCount = view.getUint32(40, true)
-	const expectedBytes = HDT1_HEADER_BYTES + eventCount * HDT1_RECORD_BYTES
+	const textByteLen = view.getUint32(44, true)
+	const eventsEnd = HDT1_HEADER_BYTES + eventCount * HDT1_RECORD_BYTES
+	const expectedBytes = eventsEnd + textByteLen
 	if (buf.length !== expectedBytes) {
 		throw new Error(`HDT1 tape length mismatch: got ${buf.length}, expected ${expectedBytes}`)
 	}
 
-	const eventWordCount = eventCount * 4
-	const events = new Uint32Array(eventWordCount)
-	for (let i = 0; i < eventWordCount; i += 1) {
-		events[i] = view.getUint32(HDT1_HEADER_BYTES + i * 4, true)
-	}
-
-	const fullWordCount = 11 + eventWordCount
-	const fullWords = new Uint32Array(fullWordCount)
-	for (let i = 0; i < fullWordCount; i += 1) {
-		fullWords[i] = view.getUint32(i * 4, true)
-	}
+	const text = buf.subarray(eventsEnd, expectedBytes).toString("utf8")
+	const tapeBytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
 
 	return {
 		magic,
@@ -91,8 +85,9 @@ export function decodeHdt1Base64(tapeBase64: string): DecodedHdt1Tape {
 		unambiguous: (flags & 1) !== 0,
 		sha256Hex,
 		eventCount,
-		events,
-		fullWords
+		textByteLen,
+		text,
+		tapeBytes
 	}
 }
 

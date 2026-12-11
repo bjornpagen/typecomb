@@ -7,7 +7,11 @@ import type { Span } from "../span.ts"
 
 /** Little-endian ASCII `"HDT1"` magic word (`0x31544448`). */
 export const HDT1_MAGIC = 0x31544448
-export const HDT1_HEADER_WORDS = 11
+/** Self-contained HDT1 header size in bytes: 4 magic + 4 flags + 32 SHA-256 + 4 event_count + 4 text_byte_len. */
+export const HDT1_HEADER_BYTES = 48
+/** Size in bytes of each post-order HDT1 event record (4 little-endian uint32 words). */
+export const HDT1_RECORD_BYTES = 16
+/** Bit 0 of the HDT1 flags word: 1 when the parse is unambiguous, 0 when ambiguous. */
 export const HDT1_FLAG_UNAMBIGUOUS = 1
 export const TAPE_TAG_TOK = 0
 export const TAPE_TAG_REDUCE = 1
@@ -21,81 +25,81 @@ export interface Hdt1Header {
 	readonly ambiguous: boolean
 	readonly sha256Hex: string
 	readonly eventCount: number
+	readonly textByteLen: number
 }
 
-export function decodeHdt1Header(tape: Uint32Array): Hdt1Header | null {
-	if (tape.length < HDT1_HEADER_WORDS) return null
-	if ((tape[0] ?? 0) !== HDT1_MAGIC) return null
-	const flags = tape[1] ?? 0
-	const eventCount = tape[10] ?? 0
-	if (tape.length !== HDT1_HEADER_WORDS + eventCount * 4) return null
+/** Decodes and bounds-checks a self-contained binary `"HDT1"` buffer header. */
+export function decodeHdt1Header(tape: Uint8Array): Hdt1Header | null {
+	if (tape.byteLength < HDT1_HEADER_BYTES) return null
+	const view = new DataView(tape.buffer, tape.byteOffset, tape.byteLength)
+	if (view.getUint32(0, true) !== HDT1_MAGIC) return null
+	const flags = view.getUint32(4, true)
+	const eventCount = view.getUint32(40, true)
+	const textByteLen = view.getUint32(44, true)
+	const expectedBytes = HDT1_HEADER_BYTES + eventCount * HDT1_RECORD_BYTES + textByteLen
+	if (tape.byteLength !== expectedBytes) return null
 
-	// Extract 32-byte SHA-256 digest from words 2..9 (little-endian byte order)
 	const hexChars = "0123456789abcdef"
 	let sha256Hex = ""
-	for (let w = 2; w < 10; w += 1) {
-		const word = tape[w] ?? 0
-		for (let shift = 0; shift < 32; shift += 8) {
-			const b = (word >>> shift) & 0xff
-			sha256Hex += (hexChars[b >>> 4] ?? "0") + (hexChars[b & 0x0f] ?? "0")
-		}
+	for (let i = 8; i < 40; i += 1) {
+		const b = tape[i] ?? 0
+		sha256Hex += (hexChars[b >>> 4] ?? "0") + (hexChars[b & 0x0f] ?? "0")
 	}
 
 	return {
 		flags,
 		ambiguous: (flags & HDT1_FLAG_UNAMBIGUOUS) === 0,
 		sha256Hex,
-		eventCount
+		eventCount,
+		textByteLen
 	}
+}
+
+/** Returns a zero-copy view of the UTF-8 source bytes embedded at the tail of an `"HDT1"` tape. */
+export function extractHdt1Text(tape: Uint8Array, header: Hdt1Header): Uint8Array {
+	const eventsEnd = HDT1_HEADER_BYTES + header.eventCount * HDT1_RECORD_BYTES
+	return tape.subarray(eventsEnd, eventsEnd + header.textByteLen)
 }
 
 /**
  * Zero-parse Derivation Tape evaluator (§12.6):
- * Walks a post-order binary `"HDT1"` buffer or raw 4-word event stream
- * `(tag_and_id, branch_idx, start_byte, end_byte)` in ONE flat iterative loop —
- * ZERO lexing, ZERO GLL, ZERO SPPF!
+ * Walks a self-contained binary `"HDT1"` buffer (48-byte header + post-order 16-byte event records +
+ * embedded UTF-8 source bytes) in ONE flat iterative loop — ZERO lexing, ZERO GLL, ZERO SPPF!
  */
 export function evalTape<K extends string, T>(
 	ir: CompiledIR,
 	entry: string,
-	input: Uint8Array,
-	tape: Uint32Array,
+	tape: Uint8Array,
 	tapeMap: LarkTapeMap
 ): ParseResult<K, T> {
-	const inputLen = input.length
-	let startWord = 0
-	let eventCount = 0
-
 	const header = decodeHdt1Header(tape)
-	if (header !== null) {
-		if (header.ambiguous) {
-			return {
-				_tag: "Ambiguous",
-				ambiguity: {
-					rule: entry,
-					span: { start: 0, end: inputLen },
-					reason: "no_resolver"
-				}
+	if (header === null) {
+		return {
+			_tag: "Rejected",
+			error: {
+				_tag: "UnexpectedEnd",
+				offset: 0,
+				expected: [],
+				context: []
 			}
 		}
-		startWord = HDT1_HEADER_WORDS
-		eventCount = header.eventCount
-	} else {
-		if (tape.length % 4 !== 0) {
-			return {
-				_tag: "Rejected",
-				error: {
-					_tag: "UnexpectedEnd",
-					offset: inputLen,
-					expected: [],
-					context: []
-				}
-			}
-		}
-		startWord = 0
-		eventCount = tape.length >>> 2
 	}
 
+	const input = extractHdt1Text(tape, header)
+	const inputLen = input.byteLength
+
+	if (header.ambiguous) {
+		return {
+			_tag: "Ambiguous",
+			ambiguity: {
+				rule: entry,
+				span: { start: 0, end: inputLen },
+				reason: "no_resolver"
+			}
+		}
+	}
+
+	const view = new DataView(tape.buffer, tape.byteOffset, tape.byteLength)
 	const valStack: unknown[] = []
 	const spanStack: Span[] = []
 
@@ -105,12 +109,12 @@ export function evalTape<K extends string, T>(
 	const ruleBranchCount = tapeMap.ruleBranchCount
 	const branchMap = tapeMap.branchMap
 
-	for (let e = 0; e < eventCount; e += 1) {
-		const base = startWord + (e << 2)
-		const tagAndId = tape[base] ?? 0
-		const branchIdx = tape[base + 1] ?? 0
-		const startByte = tape[base + 2] ?? 0
-		const endByte = tape[base + 3] ?? 0
+	for (let e = 0; e < header.eventCount; e += 1) {
+		const base = HDT1_HEADER_BYTES + e * HDT1_RECORD_BYTES
+		const tagAndId = view.getUint32(base, true)
+		const branchIdx = view.getUint32(base + 4, true)
+		const startByte = view.getUint32(base + 8, true)
+		const endByte = view.getUint32(base + 12, true)
 
 		if (startByte > endByte || endByte > inputLen) {
 			return {

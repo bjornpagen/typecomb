@@ -83,22 +83,13 @@ function budgetsFor(dialect: LarkDialect, options?: LarkOptions): DialectBudgets
 				maxLexemeStates: Number.POSITIVE_INFINITY,
 				maxTotalStates: Number.POSITIVE_INFINITY
 			}
-		case "hadal":
+		case "hadal-lark":
 			return {
 				maxBytes: options?.maxBytes ?? 65_536,
 				maxDefinitions: options?.maxDefinitions ?? 1_000,
 				maxRegexBytes: 16_384,
 				maxLexemeStates: 10_000,
 				maxTotalStates: 120_000
-			}
-		case "llguidance":
-		case "standard-lark":
-			return {
-				maxBytes: options?.maxBytes ?? Number.POSITIVE_INFINITY,
-				maxDefinitions: options?.maxDefinitions ?? Number.POSITIVE_INFINITY,
-				maxRegexBytes: Number.POSITIVE_INFINITY,
-				maxLexemeStates: Number.POSITIVE_INFINITY,
-				maxTotalStates: Number.POSITIVE_INFINITY
 			}
 		default:
 			return assertNever(dialect)
@@ -1949,7 +1940,7 @@ export function emitLark<K extends string, T>(
 
 	// Stage 1: Identify `%json` rules and traverse reachable `(rule, localState)` states from `(entry, 0)`.
 	const embeddedJsonRules = new Set<RuleId>()
-	if (emitEmbeddedJson && dialect !== "standard-lark") {
+	if (emitEmbeddedJson) {
 		for (let i = 0; i < ir.rules.length; i += 1) {
 			const r = ir.rules[i]
 			if (r !== undefined && r.jsonSchema !== null) {

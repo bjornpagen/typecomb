@@ -24,8 +24,9 @@ import { materializeArenaForest } from "../src/eval/evaluate.ts"
 import {
 	evalTape,
 	HDT1_FLAG_UNAMBIGUOUS,
-	HDT1_HEADER_WORDS,
+	HDT1_HEADER_BYTES,
 	HDT1_MAGIC,
+	HDT1_RECORD_BYTES,
 	packTapeTagId,
 	TAPE_TAG_REDUCE,
 	TAPE_TAG_TOK
@@ -593,7 +594,7 @@ describe("T-EVAL, T-AMBIG, T-SPANS, T-DETERMINISM, T-CONTEXT, T-DEDUP, and evalT
 		}
 	})
 
-	it("T-DETERMINISM & evalTape: zero-parse HDT1 & raw event tape produce bit-for-bit identical ASTs", () => {
+	it("T-DETERMINISM & evalTape: self-contained binary HDT1 tape produces bit-for-bit identical AST", () => {
 		const T = tokens({
 			Num: /[0-9]+/u,
 			Plus: /\+/u,
@@ -655,18 +656,35 @@ describe("T-EVAL, T-AMBIG, T-SPANS, T-DETERMINISM, T-CONTEXT, T-DEDUP, and evalT
 			7
 		])
 
-		const rawRes = evalTape(ir, "expr", input, rawEvents, tapeMap)
-		expect(rawRes).toEqual(expected)
+		const eventCount = rawEvents.length >>> 2
+		const hdt1 = new Uint8Array(
+			HDT1_HEADER_BYTES + eventCount * HDT1_RECORD_BYTES + input.byteLength
+		)
+		const view = new DataView(hdt1.buffer, hdt1.byteOffset, hdt1.byteLength)
+		view.setUint32(0, HDT1_MAGIC, true)
+		view.setUint32(4, HDT1_FLAG_UNAMBIGUOUS, true)
+		view.setUint32(40, eventCount, true)
+		view.setUint32(44, input.byteLength, true)
+		for (let i = 0; i < rawEvents.length; i += 1) {
+			view.setUint32(HDT1_HEADER_BYTES + i * 4, rawEvents[i] ?? 0, true)
+		}
+		hdt1.set(input, HDT1_HEADER_BYTES + eventCount * HDT1_RECORD_BYTES)
 
-		// Full HDT1 buffer with header
-		const hdt1 = new Uint32Array(HDT1_HEADER_WORDS + rawEvents.length)
-		hdt1[0] = HDT1_MAGIC
-		hdt1[1] = HDT1_FLAG_UNAMBIGUOUS // unambiguous (bit 0 = 1 matches hadal HDT1 spec)
-		hdt1[10] = rawEvents.length >>> 2
-		hdt1.set(rawEvents, HDT1_HEADER_WORDS)
-
-		const hdtRes = evalTape(ir, "expr", input, hdt1, tapeMap)
+		const hdtRes = evalTape(ir, "expr", hdt1, tapeMap)
 		expect(hdtRes).toEqual(expected)
+
+		// Ambiguous HDT1 tape returns Ambiguous directly
+		const ambig = new Uint8Array(HDT1_HEADER_BYTES + input.byteLength)
+		const aView = new DataView(ambig.buffer, ambig.byteOffset, ambig.byteLength)
+		aView.setUint32(0, HDT1_MAGIC, true)
+		aView.setUint32(4, 0, true)
+		aView.setUint32(40, 0, true)
+		aView.setUint32(44, input.byteLength, true)
+		ambig.set(input, HDT1_HEADER_BYTES)
+		expect(evalTape(ir, "expr", ambig, tapeMap)._tag).toBe("Ambiguous")
+
+		// Non-HDT1 / truncated buffer is strictly rejected
+		expect(evalTape(ir, "expr", input, tapeMap)._tag).toBe("Rejected")
 	})
 })
 

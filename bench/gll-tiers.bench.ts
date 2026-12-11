@@ -96,7 +96,7 @@ if (calcIr.fast.entryTier.get("expr") !== "PRATT_CLEAN") {
 }
 
 const larkRes = emitLark<(typeof CALC_TOKENS.kinds)[number], ExprAst>(calcIr, "expr", {
-	dialect: "hadal"
+	dialect: "hadal-lark"
 })
 if (larkRes._tag !== "Ok") {
 	throw new Error("Failed to emit Lark grammar for Calc tier benchmark")
@@ -111,8 +111,8 @@ const payloadText = Array.from(
 const payloadBytes = ENCODER.encode(payloadText)
 const payloadTokens = CALC_TOKENS.lex(payloadBytes).tokens
 
-/** Obtains the genuine post-order HDT1 Derivation Tape from `hadal` when available. */
-function loadRealHdt1Events(): Uint32Array | null {
+/** Obtains the genuine self-contained post-order HDT1 Derivation Tape from `hadal` when available. */
+function loadRealHdt1Tape(): Uint8Array | null {
 	if (!isHadalOracleAvailable()) return null
 	const req = `${JSON.stringify({ lark: calcArtifact.grammar, inputs: [payloadText], tape: true })}\n`
 	const stdout = execFileSync(resolveHadalOracleBin(), [], {
@@ -128,22 +128,21 @@ function loadRealHdt1Events(): Uint32Array | null {
 	if (b64 === undefined) return null
 	const decoded = decodeHdt1Base64(b64)
 	if (!decoded.unambiguous) return null
-	return decoded.events
+	return decoded.tapeBytes
 }
 
-const tapeEvents = loadRealHdt1Events()
+const tapeBytes = loadRealHdt1Tape()
 
 describe("All Execution Tiers (Tier 0C evalTape vs Tier 1 PRATT_CLEAN vs Tier 2 Arena GLL vs Tier 3 Streaming GLL)", () => {
 	test("End-to-end UTF-8 bytes (~300 tokens)", async ({ bench }) => {
 		const regs = [
-			...(tapeEvents !== null
+			...(tapeBytes !== null
 				? [
 						bench("Tier 0C: evalTape() [zero-lex, zero-parse HDT1 Derivation Tape]", () => {
 							evalTape<(typeof CALC_TOKENS.kinds)[number], ExprAst>(
 								calcIr,
 								"expr",
-								payloadBytes,
-								tapeEvents,
+								tapeBytes,
 								calcArtifact.tapeMap
 							)
 						})
@@ -181,14 +180,13 @@ describe("All Execution Tiers (Tier 0C evalTape vs Tier 1 PRATT_CLEAN vs Tier 2 
 
 	test("Pre-lexed parse-only (~300 tokens)", async ({ bench }) => {
 		const regs = [
-			...(tapeEvents !== null
+			...(tapeBytes !== null
 				? [
 						bench("Tier 0C: evalTape() [HDT1 Derivation Tape]", () => {
 							evalTape<(typeof CALC_TOKENS.kinds)[number], ExprAst>(
 								calcIr,
 								"expr",
-								payloadBytes,
-								tapeEvents,
+								tapeBytes,
 								calcArtifact.tapeMap
 							)
 						})

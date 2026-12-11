@@ -94,8 +94,8 @@ function createCompiledAdapter<K extends string, Rules, SK extends string = stri
 		analyze() {
 			return []
 		},
-		evalTape(entry, input, tape, tapeMap) {
-			return evalTape<K, Rules[typeof entry]>(ir, entry, input, tape, tapeMap)
+		evalTape(entry, tape, tapeMap) {
+			return evalTape<K, Rules[typeof entry]>(ir, entry, tape, tapeMap)
 		},
 		toLark(entry, options) {
 			return emitLark<K, Rules[typeof entry]>(ir, entry, options)
@@ -958,8 +958,8 @@ async function verifyDifferentialCase(
 	c: DifferentialCase,
 	seed: number
 ): Promise<void> {
-	const hadalRes = emitLark(c.ir, c.entry, { dialect: "hadal" })
-	expect(hadalRes._tag, `${c.label}: emitLark(hadal) failed`).toBe("Ok")
+	const hadalRes = emitLark(c.ir, c.entry, { dialect: "hadal-lark" })
+	expect(hadalRes._tag, `${c.label}: emitLark(hadal-lark) failed`).toBe("Ok")
 	if (hadalRes._tag !== "Ok") return
 	const hadalArt = hadalRes.artifact
 
@@ -972,7 +972,7 @@ async function verifyDifferentialCase(
 			expect(openaiRes.artifact.sha256).toBe(hadalArt.sha256)
 		}
 	} else if (hadalArt.stats.bytes <= 20_000) {
-		const hadalFixed = emitLark(c.ir, c.entry, { dialect: "hadal", compact: true })
+		const hadalFixed = emitLark(c.ir, c.entry, { dialect: "hadal-lark", compact: true })
 		const openaiFixed = emitLark(c.ir, c.entry, { dialect: "openai-lark", compact: true })
 		if (hadalFixed._tag === "Ok" && openaiFixed._tag === "Ok") {
 			expect(openaiFixed.artifact.grammar).toBe(hadalFixed.artifact.grammar)
@@ -1018,11 +1018,12 @@ async function verifyDifferentialCase(
 			if (hadalAccepted && tapeB64 !== undefined) {
 				const decoded = decodeHdt1Base64(tapeB64)
 				expect(decoded.sha256Hex).toBe(hadalArt.sha256)
+				expect(decoded.text).toBe(text)
 				if (decoded.unambiguous) {
 					const lexed = c.tokenSet.lex(bytes)
 					expect(lexed.invalid).toEqual([])
 					const direct = parseTokens(c.ir, c.entry, lexed.tokens, bytes.length)
-					const viaTape = evalTape(c.ir, c.entry, bytes, decoded.events, hadalArt.tapeMap)
+					const viaTape = evalTape(c.ir, c.entry, decoded.tapeBytes, hadalArt.tapeMap)
 					if (direct._tag === "Parsed") {
 						expect(viaTape).toEqual(direct)
 					}
@@ -1050,7 +1051,7 @@ async function assertFullTapeParity<
 	} = {}
 ): Promise<LarkArtifact<K, Rules[N]>> {
 	const larkRes = emitLark<K, Rules[N]>(ir, entry, {
-		dialect: "hadal",
+		dialect: "hadal-lark",
 		...(options.gluingStrategy !== undefined ? { gluingStrategy: options.gluingStrategy } : {})
 	})
 	expect(larkRes._tag).toBe("Ok")
@@ -1092,6 +1093,7 @@ async function assertFullTapeParity<
 			true
 		)
 		expect(decoded.sha256Hex).toBe(artifact.sha256)
+		expect(decoded.text).toBe(text)
 
 		const lexed = tokenSet.lex(bytes)
 		expect(lexed.invalid).toEqual([])
@@ -1099,23 +1101,21 @@ async function assertFullTapeParity<
 		expect(expectedParse._tag, `typecomb should parse ${JSON.stringify(text)}`).toBe("Parsed")
 		if (expectedParse._tag !== "Parsed") continue
 
-		// 1. Direct `evalTape(ir, entry, utf8Bytes, tapeEvents, artifact.tapeMap)` — bit-for-bit AST + Span equality!
+		// 1. Direct `evalTape(ir, entry, tapeBytes, artifact.tapeMap)` — bit-for-bit AST + Span equality!
 		const viaEvalTape: ParseResult<K, Rules[N]> = evalTape<K, Rules[N]>(
 			ir,
 			entry,
-			bytes,
-			decoded.events,
+			decoded.tapeBytes,
 			artifact.tapeMap
 		)
 		expect(viaEvalTape, `evalTape mismatch on ${JSON.stringify(text)}`).toEqual(expectedParse)
 
-		// 2. Full `decodeFromTape()` Tier 0C path — zero-parse-tape tier + exact AST equality!
+		// 2. Full `decodeFromTape()` Tier 0C path — self-contained binary HDT1 directly in `custom_tool_call.input`!
 		const viaDecode = decodeFromTape<K, Rules, N>(
 			compiled,
 			artifact,
 			"tool",
-			makeCompletedToolResponse("tool", text),
-			res.tapeBase64
+			makeCompletedToolResponse("tool", res.tapeBase64!)
 		)
 		expect(viaDecode).toEqual({
 			_tag: "Ok",
@@ -1873,7 +1873,7 @@ describe.skipIf(!HadalOracle.isAvailable())(
 				}
 
 				// With FOLLOW(Dot) = { Ident } gluing refinement, `(Num, Dot)` does NOT false-positive as
-				// gluing: default `dialect: "hadal"` certifies `certifiedExact === true` AND live `hadal`
+				// gluing: `dialect: "hadal-lark"` certifies `certifiedExact === true` AND live `hadal`
 				// accepts `"12.foo"` via bounded last-accept rollback with identical HDT1 tape AST!
 				const hadalArt = await assertFullTapeParity<
 					(typeof TRoll.kinds)[number],
@@ -1891,7 +1891,7 @@ describe.skipIf(!HadalOracle.isAvailable())(
 				expect(hadalArt.guarantees.certifiedExact).toBe(true)
 				expect(hadalArt.guarantees.rollbackFree).toBe(true)
 
-				// Also verify certified-exact default `dialect: "hadal"` bounded rollback when the
+				// Also verify certified-exact `dialect: "hadal-lark"` bounded rollback when the
 				// dot+ident suffix is lexed as `Prop: /\.[a-z]+/u` (zero gluing false positive).
 				const TPropRoll = tokens({
 					Float: /[0-9]+\.[0-9]+/u,

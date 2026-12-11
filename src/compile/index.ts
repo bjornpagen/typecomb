@@ -242,12 +242,11 @@ export function compile<K extends string, Rules, SK extends string = string>(
 
 		evalTape<N extends keyof Rules & string>(
 			entry: N,
-			input: Uint8Array,
-			tape: Uint32Array,
+			tape: Uint8Array,
 			tapeMap: LarkTapeMap
 		): ParseResult<K, Rules[N]> {
 			assertValidEntry(ir, entry)
-			return evalTape<K, Rules[N]>(ir, entry, input, tape, tapeMap)
+			return evalTape<K, Rules[N]>(ir, entry, tape, tapeMap)
 		},
 
 		toLark<N extends keyof Rules & string>(

@@ -1,21 +1,14 @@
-import type { Compiled, LarkArtifact, LarkGuarantees } from "../compile/types.ts"
+import type { Compiled, LarkArtifact, LarkDialect, LarkGuarantees } from "../compile/types.ts"
 import { assertNever } from "../errors.ts"
+import { decodeHdt1Header, extractHdt1Text, HDT1_HEADER_BYTES } from "../eval/tape.ts"
 import { brandConstrainedText, recoverKind, recoverTrustedJson } from "../internal/erased.ts"
 import { type JsonParser, toJsonSchema } from "../json.ts"
 import type { ParseResult } from "../results.ts"
 
-const HDT1_HEADER_BYTES = 44
-const HDT1_RECORD_BYTES = 16
 const HDT1_MAGIC_0 = 0x48 // 'H'
 const HDT1_MAGIC_1 = 0x44 // 'D'
 const HDT1_MAGIC_2 = 0x54 // 'T'
 const HDT1_MAGIC_3 = 0x31 // '1'
-const HDT1_FLAG_UNAMBIGUOUS = 1
-
-/** HTTP headers opting into `hadal`'s post-EOS Derivation Tape (ignored/omitted for hosted OpenAI). */
-export const HADAL_DERIVATION_HEADERS = {
-	"X-Hadal-Derivation": "1"
-} as const
 
 /** Minimal structural view of an OpenAI / `hadal` Responses API reply (zero SDK dependency). */
 export interface HadalResponseLike {
@@ -51,6 +44,11 @@ export type DecodeError<K extends string> =
 	| { readonly _tag: "IncompleteResponse"; readonly reason: string; readonly rawText: string }
 	| { readonly _tag: "FailedResponse" }
 	| { readonly _tag: "MissingOutput"; readonly toolName?: string }
+	| {
+			readonly _tag: "WrongDialect"
+			readonly expected: LarkDialect
+			readonly actual: LarkDialect
+	  }
 	| { readonly _tag: "UncertifiedGrammar"; readonly guarantees: LarkGuarantees }
 	| { readonly _tag: "InvalidJsonPayload"; readonly message: string }
 	| {
@@ -208,7 +206,11 @@ function toParseFailedError<K extends string, T>(
 	}
 }
 
-/** Builds an OpenAI / `hadal` `POST /v1/responses` custom tool carrying the certified Lark grammar. */
+/**
+ * Builds an OpenAI / `hadal` `POST /v1/responses` custom tool carrying the certified Lark grammar:
+ * - `"openai-lark"` emits `syntax: "lark"` (OpenAI upstream plain UTF-8 `custom_tool_call.input`).
+ * - `"hadal-lark"` emits `syntax: "hadal-lark"` (self-contained base64 `"HDT1"` binary derivation tape in `custom_tool_call.input`).
+ */
 export function toCustomTool<K extends string, T>(
 	name: string,
 	description: string,
@@ -219,7 +221,7 @@ export function toCustomTool<K extends string, T>(
 	readonly description: string
 	readonly format: {
 		readonly type: "grammar"
-		readonly syntax: "lark"
+		readonly syntax: "lark" | "hadal-lark"
 		readonly definition: string
 	}
 } {
@@ -229,7 +231,7 @@ export function toCustomTool<K extends string, T>(
 		description,
 		format: {
 			type: "grammar",
-			syntax: "lark",
+			syntax: artifact.dialect === "hadal-lark" ? "hadal-lark" : "lark",
 			definition: artifact.grammar
 		}
 	}
@@ -254,9 +256,9 @@ export function toJsonSchemaFormat<T>(
 }
 
 /**
- * TIER 0A — ZERO-PARSE BRANDED EXTRACTION (O(1) CPU, zero lexing, zero parsing):
- * Verifies `response.status === "completed"` and `artifact.guarantees.certifiedExact`,
- * then brands `custom_tool_call.input` as `ConstrainedText<string>`.
+ * TIER 0A — ZERO-PARSE BRANDED EXTRACTION (for `"openai-lark"` plain-text responses):
+ * Verifies `response.status === "completed"`, `artifact.dialect === "openai-lark"`, and
+ * `artifact.guarantees.certifiedExact`, then brands `custom_tool_call.input` as `ConstrainedText<string>`.
  */
 export function decodeConstrainedText<K extends string, T>(
 	artifact: LarkArtifact<K, T>,
@@ -269,6 +271,12 @@ export function decodeConstrainedText<K extends string, T>(
 	)
 	if (statusErr !== null) {
 		return { _tag: "Err", error: statusErr }
+	}
+	if (artifact.dialect !== "openai-lark") {
+		return {
+			_tag: "Err",
+			error: { _tag: "WrongDialect", expected: "openai-lark", actual: artifact.dialect }
+		}
 	}
 	if (!artifact.guarantees.certifiedExact) {
 		return {
@@ -331,17 +339,20 @@ export function decodeJsonTrusted<T>(
 }
 
 /**
- * TIER 0C — ZERO-PARSE DERIVATION TAPE EXTRACTION (for co-designed `hadal`):
- * Validates `status === "completed"`, `"HDT1"` magic, and cryptographic `sha256 === artifact.sha256`.
- * - If valid and `unambiguous` bit set: runs `compiled.evalTape()` with zero lexing and zero parsing.
- * - If tape is absent or marked ambiguous: transparently falls back to Tier 1 `decodeTrusted()`.
+ * TIER 0C — ZERO-PARSE BINARY `"HDT1"` DERIVATION TAPE EXTRACTION (for `"hadal-lark"`):
+ * `syntax: "hadal-lark"` exclusively returns a self-contained base64 `"HDT1"` binary tape directly in
+ * `custom_tool_call.input` (48-byte header + post-order events + embedded UTF-8 source bytes; zero custom HTTP headers).
+ * - Validates `status === "completed"`, `artifact.dialect === "hadal-lark"`, `"HDT1"` magic, exact byte length,
+ *   and cryptographic `sha256 === artifact.sha256`.
+ * - If unambiguous: runs `compiled.evalTape()` with zero lexing and zero parsing (`tier: "zero-parse-tape"`).
+ * - If the validated binary `"HDT1"` tape is marked ambiguous (e.g., grammar uses user resolvers): parses the
+ *   embedded UTF-8 source bytes from the binary tape via `compiled.parse()`.
  */
 export function decodeFromTape<K extends string, Rules, N extends keyof Rules & string>(
 	compiled: Compiled<K, Rules>,
 	artifact: LarkArtifact<K, Rules[N]>,
 	toolName: string,
-	response: HadalResponseLike,
-	tapeBase64?: string | null
+	response: HadalResponseLike
 ): DecodeResult<K, Rules[N]> {
 	const statusErr = checkResponseCompleted<K>(
 		response,
@@ -350,55 +361,55 @@ export function decodeFromTape<K extends string, Rules, N extends keyof Rules & 
 	if (statusErr !== null) {
 		return { _tag: "Err", error: statusErr }
 	}
-	const raw = extractCustomToolInput(response, toolName)
-	if (raw === null) {
+	if (artifact.dialect !== "hadal-lark") {
+		return {
+			_tag: "Err",
+			error: { _tag: "WrongDialect", expected: "hadal-lark", actual: artifact.dialect }
+		}
+	}
+	const rawBase64 = extractCustomToolInput(response, toolName)
+	if (rawBase64 === null) {
 		return { _tag: "Err", error: { _tag: "MissingOutput", toolName } }
 	}
 
-	if (tapeBase64 === undefined || tapeBase64 === null || tapeBase64.length === 0) {
-		return decodeTrusted<K, Rules, N>(compiled, artifact, toolName, response)
-	}
-
-	const buf = Buffer.from(tapeBase64, "base64")
-	if (buf.length < HDT1_HEADER_BYTES) {
+	const buf = Buffer.from(rawBase64, "base64")
+	const tapeBytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
+	if (tapeBytes.byteLength < HDT1_HEADER_BYTES) {
 		return { _tag: "Err", error: { _tag: "InvalidTape", reason: "truncated" } }
 	}
 	if (
-		buf[0] !== HDT1_MAGIC_0 ||
-		buf[1] !== HDT1_MAGIC_1 ||
-		buf[2] !== HDT1_MAGIC_2 ||
-		buf[3] !== HDT1_MAGIC_3
+		tapeBytes[0] !== HDT1_MAGIC_0 ||
+		tapeBytes[1] !== HDT1_MAGIC_1 ||
+		tapeBytes[2] !== HDT1_MAGIC_2 ||
+		tapeBytes[3] !== HDT1_MAGIC_3
 	) {
 		return { _tag: "Err", error: { _tag: "InvalidTape", reason: "bad_magic" } }
 	}
 
-	const tapeSha256 = buf.subarray(8, 40).toString("hex")
-	if (tapeSha256 !== artifact.sha256.toLowerCase()) {
+	const header = decodeHdt1Header(tapeBytes)
+	if (header === null) {
+		return { _tag: "Err", error: { _tag: "InvalidTape", reason: "truncated" } }
+	}
+	if (header.sha256Hex !== artifact.sha256.toLowerCase()) {
 		return { _tag: "Err", error: { _tag: "InvalidTape", reason: "sha256_mismatch" } }
 	}
 
-	const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
-	const flags = view.getUint32(4, true)
-	if ((flags & HDT1_FLAG_UNAMBIGUOUS) === 0) {
-		// Ambiguous derivation tape (e.g. grammar has user resolvers): fall back cleanly to Tier 1.
-		return decodeTrusted<K, Rules, N>(compiled, artifact, toolName, response)
-	}
-
-	const eventCount = view.getUint32(40, true)
-	const expectedBytes = HDT1_HEADER_BYTES + eventCount * HDT1_RECORD_BYTES
-	if (buf.length !== expectedBytes) {
-		return { _tag: "Err", error: { _tag: "InvalidTape", reason: "truncated" } }
-	}
-
-	const wordCount = eventCount * 4
-	const events = new Uint32Array(wordCount)
-	for (let i = 0; i < wordCount; i += 1) {
-		events[i] = view.getUint32(HDT1_HEADER_BYTES + i * 4, true)
-	}
-
 	const entryName = recoverKind<N>(artifact.entry)
-	const utf8Bytes = encodeUtf8Bytes(raw)
-	const parsed = compiled.evalTape(entryName, utf8Bytes, events, artifact.tapeMap)
+	if (header.ambiguous) {
+		const embeddedUtf8 = extractHdt1Text(tapeBytes, header)
+		const parsed = compiled.parse(entryName, embeddedUtf8)
+		if (parsed._tag === "Parsed") {
+			const tier = compiled.tierOf(entryName) === "GENERAL" ? "gll" : "fast-ll1-pratt"
+			return {
+				_tag: "Ok",
+				value: parsed.value,
+				tier
+			}
+		}
+		return { _tag: "Err", error: toParseFailedError(parsed) }
+	}
+
+	const parsed = compiled.evalTape(entryName, tapeBytes, artifact.tapeMap)
 	if (parsed._tag === "Parsed") {
 		return {
 			_tag: "Ok",
@@ -410,9 +421,9 @@ export function decodeFromTape<K extends string, Rules, N extends keyof Rules & 
 }
 
 /**
- * TIER 1 — CERTIFIED ZERO-SPPF FAST-PATH DECODING (for hosted OpenAI or non-tape callers):
- * Verifies `response.status === "completed"`, encodes `custom_tool_call.input` as UTF-8 bytes,
- * and parses via `compiled.parse()` (reporting `"fast-ll1-pratt"` or `"gll"`).
+ * TIER 1 — CERTIFIED ZERO-SPPF FAST-PATH DECODING (for `"openai-lark"` plain-text responses):
+ * Verifies `response.status === "completed"` and `artifact.dialect === "openai-lark"`, encodes
+ * `custom_tool_call.input` as UTF-8 bytes, and parses via `compiled.parse()` (reporting `"fast-ll1-pratt"` or `"gll"`).
  */
 export function decodeTrusted<K extends string, Rules, N extends keyof Rules & string>(
 	compiled: Compiled<K, Rules>,
@@ -426,6 +437,12 @@ export function decodeTrusted<K extends string, Rules, N extends keyof Rules & s
 	)
 	if (statusErr !== null) {
 		return { _tag: "Err", error: statusErr }
+	}
+	if (artifact.dialect !== "openai-lark") {
+		return {
+			_tag: "Err",
+			error: { _tag: "WrongDialect", expected: "openai-lark", actual: artifact.dialect }
+		}
 	}
 	const raw = extractCustomToolInput(response, toolName)
 	if (raw === null) {

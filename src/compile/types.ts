@@ -45,7 +45,7 @@ export interface DeterministicCompiled<K extends string, T, SK extends string = 
 	start(): ParseState<K, T>
 }
 
-export type LarkDialect = "openai-lark" | "hadal" | "llguidance" | "standard-lark"
+export type LarkDialect = "openai-lark" | "hadal-lark"
 
 export interface LarkOptions {
 	readonly dialect?: LarkDialect
@@ -95,11 +95,6 @@ export type LarkProblem<K extends string = string> =
 			readonly metric: "bytes" | "definitions" | "regexBytes" | "lexemeStates" | "totalStates"
 			readonly used: number
 			readonly limit: number
-	  }
-	| {
-			readonly _tag: "UnsupportedPriorityOverlap"
-			readonly kind: K
-			readonly dialect: LarkDialect
 	  }
 	| {
 			readonly _tag: "TokenGluingUnavoidable"
@@ -193,8 +188,7 @@ export interface Compiled<K extends string, Rules, SK extends string = string> {
 	analyze(options?: AnalyzeOptions): readonly GrammarWarning<K>[]
 	evalTape<N extends keyof Rules & string>(
 		entry: N,
-		input: Uint8Array,
-		tape: Uint32Array,
+		tape: Uint8Array,
 		tapeMap: LarkTapeMap
 	): ParseResult<K, Rules[N]>
 	toLark<N extends keyof Rules & string>(entry: N, options?: LarkOptions): LarkResult<K, Rules[N]>

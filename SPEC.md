@@ -710,15 +710,15 @@ export interface Compiled<K extends string, Rules, SK extends string = string> {
   certifyDeterministic<N extends keyof Rules & string>(entry: N): DeterministicCompiled<K, Rules[N], SK> | null
   analyze(options?: AnalyzeOptions): readonly GrammarWarning<K>[]
   /**
-   * Zero-parse, zero-lex derivation tape evaluator (§12.5–§12.6): replays a `hadal` post-order
-   * derivation tape directly into `Build` callbacks in one linear loop over `Uint32Array`.
+   * Zero-parse, zero-lex derivation tape evaluator (§12.5–§12.6): replays a self-contained binary
+   * `"HDT1"` tape (`48`-byte header + post-order events + embedded UTF-8 bytes) directly into `Build` callbacks.
    */
   evalTape<N extends keyof Rules & string>(
     entry: N,
-    input: Uint8Array,
-    tape: Uint32Array,
+    tape: Uint8Array,
+    tapeMap: LarkTapeMap,
   ): ParseResult<K, Rules[N]>
-  /** Certified Lark grammar serializer targeting co-designed `hadal`, OpenAI Responses API, `llguidance`, or standard Lark (§12). */
+  /** Certified Lark grammar serializer targeting `"openai-lark"` or `"hadal-lark"` (§12). */
   toLark<N extends keyof Rules & string>(entry: N, options?: LarkOptions): LarkResult<K, Rules[N]>
 }
 ```
@@ -939,8 +939,8 @@ const DetCalc = Calc.certifyDeterministic("expr")! // non-null: Calc is provably
 const res = DetCalc.parse(new TextEncoder().encode("-2^2 + f(1, 2)!"))
 // res is DeterministicParseResult (NO `Ambiguous` branch to handle!)
 
-// 2. Certified Lark grammar for hadal / OpenAI Responses API:
-const lark = Calc.toLark("expr", { dialect: "hadal" })
+// 2. Certified Lark grammar for hadal (`hadal-lark`) or OpenAI Responses API (`openai-lark`):
+const lark = Calc.toLark("expr", { dialect: "hadal-lark" })
 // lark.ok === true, lark.artifact.certifiedExact === true, precedence states expanded cleanly!
 ```
 
@@ -1853,19 +1853,20 @@ return diagnostics empty ? result : with diagnostics, mapping Parsed to Recovere
 ### 12.1 Public API (`src/lark/`, `src/hadal/`)
 
 ```ts
-export type LarkDialect = "openai-lark" | "hadal" | "llguidance" | "standard-lark"
+export type LarkDialect = "openai-lark" | "hadal-lark"
 
 export interface LarkOptions {
   /**
-   * Target engine dialect and pre-flight budgets. Default `"openai-lark"` — 100% compatible with BOTH
-   * upstream OpenAI `/v1/responses` (`llguidance`) AND `hadal` (no proprietary Lark syntax!).
-   * `"hadal"` uses identical OpenAI-compatible syntax with `hadal`'s larger budgets (64 KiB / 1,000 defs)
-   * and assumes `hadal`'s bounded lexer rollback (`rollbackFree = true`).
+   * Target engine dialect and pre-flight budgets. Default `"openai-lark"` — 100% compatible with
+   * upstream OpenAI `/v1/responses` (`syntax: "lark"`, plain UTF-8 `custom_tool_call.input`).
+   * `"hadal-lark"` emits identical Lark grammar syntax with `hadal`'s larger budgets (64 KiB / 1,000 defs),
+   * assumes `hadal`'s bounded lexer rollback (`rollbackFree = true`), and targets `hadal`'s binary-only
+   * `syntax: "hadal-lark"` self-contained `"HDT1"` response format.
    */
   readonly dialect?: LarkDialect
-  /** Override maximum serialized UTF-8 byte budget (defaults: hadal 65536, openai-responses 20000, llguidance/standard unlimited). */
+  /** Override maximum serialized UTF-8 byte budget (defaults: hadal-lark 65536, openai-lark 20000). */
   readonly maxBytes?: number
-  /** Override maximum total rules + terminals budget (default: hadal 1000). */
+  /** Override maximum total rules + terminals budget (default: hadal-lark 1000, openai-lark unlimited). */
   readonly maxDefinitions?: number
   /**
    * How to handle adjacent token pairs that can glue under global maximal munch (§12.4):
@@ -1884,7 +1885,7 @@ export interface LarkOptions {
   readonly emitEmbeddedJson?: boolean
   /**
    * Compress rule names (`r0`, `r1`, ...) and inline single-use non-recursive rules to stay within
-   * OpenAI's ~20 KiB and `hadal`'s 64 KiB / 1,000-definition limits. Default true for `"openai-responses"`, `"auto"` for `"hadal"`.
+   * OpenAI's ~20 KiB and `hadal-lark`'s 64 KiB / 1,000-definition limits. Default `"auto"`.
    */
   readonly compact?: boolean | "auto"
 }
@@ -1913,7 +1914,6 @@ export type LarkWarning<K extends string = string> =
 
 export type LarkProblem<K extends string = string> =
   | { readonly _tag: "BudgetExceeded"; readonly metric: "bytes" | "definitions" | "regexBytes" | "lexemeStates" | "totalStates"; readonly used: number; readonly limit: number }
-  | { readonly _tag: "UnsupportedPriorityOverlap"; readonly kind: K; readonly dialect: LarkDialect }
   | { readonly _tag: "TokenGluingUnavoidable"; readonly left: K; readonly right: K; readonly witness: string; readonly reason: "no_skip_token" | "skip_not_universal" | "strict_mode" }
   | { readonly _tag: "RollbackHazardError"; readonly left: K; readonly right: K; readonly trapToken: K; readonly witness: string }
   | { readonly _tag: "UnsupportedOverlapToken"; readonly kind: K }
@@ -1956,19 +1956,19 @@ export type LarkResult<K extends string, T> =
 
 ### 12.2 Target dialect specification (100% OpenAI-upstream compatible across `hadal` and OpenAI)
 
-**Zero proprietary Lark syntax:** `"openai-lark"` (default) and `"hadal"` emit the **exact same OpenAI-upstream / `llguidance` Lark grammar syntax** so every generated grammar works identically on OpenAI's hosted `/v1/responses` API AND on `hadal`. Only budget limits and rollback assumptions differ between `"openai-lark"` and `"hadal"`:
+**Zero proprietary Lark syntax:** `"openai-lark"` (default) and `"hadal-lark"` emit the **exact same OpenAI-upstream / `llguidance` Lark grammar syntax** so every generated grammar works identically on OpenAI's hosted `/v1/responses` API AND on `hadal`. Only budget limits, rollback assumptions, and wire response format (`syntax: "lark"` plain UTF-8 vs `syntax: "hadal-lark"` binary-only `"HDT1"`) differ between `"openai-lark"` and `"hadal-lark"`:
 
-| Constraint                | OpenAI Upstream (`"openai-lark"` / `"llguidance"`)                                                        | Upgraded `hadal` (`"hadal"`, §12.6)                                                                                                 | Serializer Enforcement                                                                                                      |
-| ------------------------- | --------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| Entry rule                | Literal lowercase `start` required                                                                        | Same                                                                                                                                | Always emit `start: r_<entry>`.                                                                                             |
-| Identifier case           | Zero `[a-z]` after leading `_` → **Terminal**; ≥ 1 `[a-z]` → **Rule**. Leading `_` + digit/dash invalid.  | Same                                                                                                                                | Mangle terminals to `T_<UPPER>`; rules to `r_<lower>`.                                                                      |
-| Size bounds               | `~20,000` bytes soft cap                                                                                  | `lark_bytes <= 65,536`, `rules + terminals <= 1,000`, `regex_bytes <= 16,384`, `lexeme_states <= 10,000`, `total_states <= 120,000` | Checked pre-flight before returning `Ok`.                                                                                   |
-| Terminal `&` / `~`        | Supported in terminals & `%ignore` (`~` raw-byte complement → always intersect with valid-UTF-8 base)     | Same                                                                                                                                | Always emit `BASE & ~(EXCL)` with valid-UTF-8 `BASE`.                                                                       |
-| Terminal `.priority`      | Refused                                                                                                   | Refused                                                                                                                             | Exact `& ~(...)` priority subtraction (§12.4) in both!                                                                      |
-| Portable regexes          | Normalized `CharClass` rewrites (`\D`/`\W`/`\s`/`\S`/`\0`/`[\b]`/`\p{...}`/ASCII-folded `i`, escaped `/`) | Accepts identical portable regexes cleanly                                                                                          | Always emits portable normalized `CharClass`es (§12.3) so output works identically on BOTH OpenAI upstream and `hadal`!     |
-| Right recursion (Leo)     | Upstream Earley (`max_row_items` bounded)                                                                 | **Native Leo optimization** in `hadal/src/grammar/parser.cc` (§12.6)                                                                | Always emits `many`/`sepBy` as inline Lark `*`/`+` (left-recursive in both!).                                               |
-| Lexer rollback (`12.foo`) | 1-byte non-backtracking greedy lexer (`RollbackHazard` possible)                                          | **Bounded last-accept rollback** in `hadal/src/grammar/parser.cc` (§12.6)                                                           | Under `"hadal"`, `rollbackFree = true`; under `"openai-lark"`/`"llguidance"`, Theorem 3 checks and emits exact BFS witness! |
-| Derivation Tape           | Not available (raw string only; falls back to Tier 1 ~10 µs `decodeTrusted`)                              | **Opt-in HTTP header `X-Hadal-Derivation: 1`** (§12.6; zero JSON schema change!) → **zero-parse `evalTape()`!**                     | `decodeFromTape()` uses tape when present, falls back cleanly to Tier 1 `decodeTrusted()`.                                  |
+| Constraint                | OpenAI Upstream (`"openai-lark"`)                                                                         | Upgraded `hadal` (`"hadal-lark"`, §12.6)                                                                                            | Serializer Enforcement                                                                                                           |
+| ------------------------- | --------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| Entry rule                | Literal lowercase `start` required                                                                        | Same                                                                                                                                | Always emit `start: r_<entry>`.                                                                                                  |
+| Identifier case           | Zero `[a-z]` after leading `_` → **Terminal**; ≥ 1 `[a-z]` → **Rule**. Leading `_` + digit/dash invalid.  | Same                                                                                                                                | Mangle terminals to `T_<UPPER>`; rules to `r_<lower>`.                                                                           |
+| Size bounds               | `~20,000` bytes soft cap                                                                                  | `lark_bytes <= 65,536`, `rules + terminals <= 1,000`, `regex_bytes <= 16,384`, `lexeme_states <= 10,000`, `total_states <= 120,000` | Checked pre-flight before returning `Ok`.                                                                                        |
+| Terminal `&` / `~`        | Supported in terminals & `%ignore` (`~` raw-byte complement → always intersect with valid-UTF-8 base)     | Same                                                                                                                                | Always emit `BASE & ~(EXCL)` with valid-UTF-8 `BASE`.                                                                            |
+| Terminal `.priority`      | Refused                                                                                                   | Refused                                                                                                                             | Exact `& ~(...)` priority subtraction (§12.4) in both!                                                                           |
+| Portable regexes          | Normalized `CharClass` rewrites (`\D`/`\W`/`\s`/`\S`/`\0`/`[\b]`/`\p{...}`/ASCII-folded `i`, escaped `/`) | Accepts identical portable regexes cleanly                                                                                          | Always emits portable normalized `CharClass`es (§12.3) so output works identically on BOTH OpenAI upstream and `hadal`!          |
+| Right recursion (Leo)     | Upstream Earley (`max_row_items` bounded)                                                                 | **Native Leo optimization** in `hadal/src/grammar/parser.cc` (§12.6)                                                                | Always emits `many`/`sepBy` as inline Lark `*`/`+` (left-recursive in both!).                                                    |
+| Lexer rollback (`12.foo`) | 1-byte non-backtracking greedy lexer (`RollbackHazard` possible)                                          | **Bounded last-accept rollback** in `hadal/src/grammar/parser.cc` (§12.6)                                                           | Under `"hadal-lark"`, `rollbackFree = true`; under `"openai-lark"`, Theorem 3 checks and emits exact BFS witness!                |
+| Wire format / Tape        | `syntax: "lark"` → plain UTF-8 `custom_tool_call.input` (Tier 0A / Tier 1 `decodeTrusted`)                | **`syntax: "hadal-lark"` → self-contained base64 `"HDT1"` binary tape directly in `custom_tool_call.input`** (zero custom headers!) | `decodeFromTape()` requires `"hadal-lark"` binary `"HDT1"`; `decodeConstrainedText()`/`decodeTrusted()` require `"openai-lark"`. |
 
 ### 12.3 Five-stage sound compilation pipeline (`src/lark/emit.ts`)
 
@@ -2073,15 +2073,17 @@ export type DecodeError<K extends string> =
   | { readonly _tag: "IncompleteResponse"; readonly reason: string; readonly rawText: string }
   | { readonly _tag: "FailedResponse" }
   | { readonly _tag: "MissingOutput"; readonly toolName?: string }
+  | { readonly _tag: "WrongDialect"; readonly expected: LarkDialect; readonly actual: LarkDialect }
   | { readonly _tag: "UncertifiedGrammar"; readonly guarantees: LarkGuarantees }
   | { readonly _tag: "InvalidJsonPayload"; readonly message: string }
+  | { readonly _tag: "InvalidTape"; readonly reason: "bad_magic" | "truncated" | "sha256_mismatch" }
   | { readonly _tag: "ParseFailed"; readonly result: ParseResult<K, never> }
 
 export type DecodeResult<K extends string, T> =
   | { readonly _tag: "Ok"; readonly value: T; readonly tier: "zero-parse-text" | "zero-parse-json" | "zero-parse-tape" | "fast-ll1-pratt" | "gll" }
   | { readonly _tag: "Err"; readonly error: DecodeError<K> }
 
-/** Builds an OpenAI / hadal `POST /v1/responses` custom tool carrying the certified Lark grammar. */
+/** Builds an OpenAI (`syntax: "lark"`) or `hadal` (`syntax: "hadal-lark"`) `POST /v1/responses` custom tool. */
 export function toCustomTool<K extends string, T>(
   name: string,
   description: string,
@@ -2090,11 +2092,8 @@ export function toCustomTool<K extends string, T>(
   readonly type: "custom"
   readonly name: string
   readonly description: string
-  readonly format: { readonly type: "grammar"; readonly syntax: "lark"; readonly definition: string }
+  readonly format: { readonly type: "grammar"; readonly syntax: "lark" | "hadal-lark"; readonly definition: string }
 }
-
-/** HTTP headers opting into `hadal`'s post-EOS Derivation Tape (§12.6; ignored/omitted for hosted OpenAI). */
-export const HADAL_DERIVATION_HEADERS: Readonly<Record<string, string>> // { "X-Hadal-Derivation": "1" }
 
 /** Builds an OpenAI / hadal `text.format` (`json_schema`) payload directly from a `JsonParser<T>`. */
 export function toJsonSchemaFormat<T>(
@@ -2132,19 +2131,19 @@ export function decodeJsonTrusted<T>(
 ): DecodeResult<never, T>
 
 /**
- * TIER 0C — ZERO-PARSE DERIVATION TAPE EXTRACTION (zero client lexing, zero client parsing — ANY AST!):
- * Consumes the binary Derivation Tape emitted by co-designed `hadal` (§12.6, header `X-Hadal-Derivation-Tape`).
- * Verifies `response.status === "completed"` and cryptographic `tape.sha256 === artifact.sha256`:
+ * TIER 0C — ZERO-PARSE BINARY `"HDT1"` DERIVATION TAPE EXTRACTION (for `"hadal-lark"`, ANY AST!):
+ * Consumes the self-contained base64 `"HDT1"` binary tape emitted directly in `custom_tool_call.input` by
+ * `hadal` when `syntax: "hadal-lark"` is requested (§12.6; zero custom HTTP headers).
+ * Verifies `response.status === "completed"`, `artifact.dialect === "hadal-lark"`, `"HDT1"` magic, exact byte length,
+ * and cryptographic `tape.sha256 === artifact.sha256`:
  * - If unambiguous: runs `compiled.evalTape()` — a single linear `for`-loop invoking `Build` callbacks directly!
- * - If `tape.ambiguous` (grammar has user resolvers) or tape absent (e.g., hosted OpenAI): falls back cleanly
- *   to Tier 1 `decodeTrusted()`!
+ * - If `tape.ambiguous` (grammar has user resolvers): parses the embedded UTF-8 source bytes from the binary tape.
  */
 export function decodeFromTape<K extends string, Rules, N extends keyof Rules & string>(
   compiled: Compiled<K, Rules>,
   artifact: LarkArtifact<K, Rules[N]>,
   toolName: string,
   response: HadalResponseLike,
-  tapeBase64?: string | null,
 ): DecodeResult<K, Rules[N]>
 
 /**
@@ -2169,8 +2168,8 @@ Because we control both `typecomb` and `hadal`, four surgical hard-cutover upgra
 
 1. **Post-EOS Derivation Tape (`hadal/src/grammar/{builder.cc, compiled.cc, parser.cc, matcher.cc}` + `src/openai/`):**
    - **Zero decode-time cost:** `parser.cc` already keeps every committed `Row` in `rows_` until request completion. Add only `std::uint32_t byte_offset` to `Row` (4 bytes/row) and preserve rule/branch metadata on `CompiledGrammar` for named Lark rules (and `sha256` of the submitted Lark definition).
-   - **Once at EOS (only when request carries `X-Hadal-Derivation: 1`):** Run Scott (2008)'s backward trace over `rows_` in C++26 (~10 µs) to verify uniqueness (`ambiguous` bit) and serialize the flat little-endian binary tape `"HDT1" | flags:u32 | sha256:32B | count:u32 | (tag_and_id:u32, aux:u32, startByte:u32, endByte:u32)*` into response header `X-Hadal-Derivation-Tape` (base64, or SSE event metadata on streaming `custom_tool_call.done`). Standard OpenAI SDK clients without the header see zero wire changes.
-   - **In `typecomb` (`src/eval/tape.ts`):** `compiled.evalTape(entry, input, tape)` validates tape bounds & `sha256`, walks the post-order tape in one flat loop pushing `Token` views (`TOK`) and applying `Build` (`REDUCE`) onto a value stack, returning `{ _tag: "Parsed", value, span }` with **zero lexing and zero parsing**.
+   - **Once at EOS (exclusively for `syntax: "hadal-lark"`):** Run Scott (2008)'s backward trace over `rows_` in C++26 (~10 µs) to verify uniqueness (`ambiguous` bit) and serialize the self-contained flat little-endian binary tape `"HDT1" | flags:u32 | sha256:32B | event_count:u32 | text_byte_len:u32 | (tag_and_id:u32, aux:u32, startByte:u32, endByte:u32)* | utf8_source_bytes` as base64 directly into `custom_tool_call.input` (zero custom HTTP headers!). Standard `syntax: "lark"` stays 100% verbatim OpenAI upstream plain UTF-8.
+   - **In `typecomb` (`src/eval/tape.ts`):** `compiled.evalTape(entry, tape, tapeMap)` validates the 48-byte header, slices the embedded UTF-8 source bytes from the tail, and walks the post-order events in one flat loop pushing `Token` views (`TOK`) and applying `Build` (`REDUCE`) onto a value stack, returning `{ _tag: "Parsed", value, span }` with **zero lexing and zero parsing**.
 2. **Leo's Right-Recursion Optimization in `hadal/src/grammar/parser.cc` (~100 LOC C++26):**
    - Add deterministic transitive Leo items (`LeoItem` table per row for single-waiter right-final completions) so arbitrary right-recursive Lark rules stay $O(1)$ items/row instead of $O(n)$, eliminating `MatchFault::RowTooLarge` (`max_row_items = 65,536`) and accelerating constrained decoding.
 3. **Bounded Last-Accept Lexer Rollback in `hadal/src/grammar/parser.cc`:**
@@ -2346,7 +2345,7 @@ All v1.0 suites (`T-LEX`, `T-LEX-ORACLE`, `T-LEX-LINEAR`, `T-TOKENLOG`, `T-TYPES
   2. Samples valid strings from `hadal`'s matcher and asserts `compiled.parse(entry, bytes)._tag === "Parsed"` whenever `certifiedExact === true`!
   3. Samples valid strings from `typecomb` and asserts `hadal` accepts them whenever `rollbackFree === true` (modulo mandatory `WS+` where inserted)!
   4. Verifies `RollbackHazard` detects `12.foo` (`Num`/`Float`/`Dot`/`Ident`) with concrete witness!
-- **`T-TAPE-EQUIV` (differential property test against `hadal-grammar-oracle`):** feeds random valid inputs through `hadal-grammar-oracle` to produce binary Derivation Tapes, runs `compiled.evalTape(entry, bytes, tape)`, and asserts bit-for-bit deep equality with `compiled.parse(entry, bytes)` across precedence DAGs, left/right recursion, `notFollowedBy`, and `Calc`-style ASTs!
+- **`T-TAPE-EQUIV` (differential property test against `hadal-grammar-oracle`):** feeds random valid inputs through `hadal-grammar-oracle` to produce self-contained binary Derivation Tapes, runs `compiled.evalTape(entry, tape, tapeMap)`, and asserts bit-for-bit deep equality with `compiled.parse(entry, bytes)` across precedence DAGs, left/right recursion, `notFollowedBy`, and `Calc`-style ASTs!
 - **`T-JSON-BYPASS` & `T-HADAL`:** tests `json.*` normal byte parsing (`parse`), `%json` Lark emission, `toCustomTool`, `toJsonSchemaFormat`, Tier 0A `decodeConstrainedText`, Tier 0B `decodeJsonTrusted` (and verifies `status: "incomplete"` is NEVER cast!), Tier 0C `decodeFromTape` (including cryptographic `sha256` mismatch rejection & ambiguity fallback), and Tier 1 `decodeTrusted`.
 
 ---

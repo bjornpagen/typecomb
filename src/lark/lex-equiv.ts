@@ -293,22 +293,7 @@ export function certifyLexicalEquivalence<K extends string>(
 	}
 
 	const emittedDeclIndices = [...neededDecls].toSorted((a, b) => a - b)
-
-	let priorityExact = true
-	if (dialect === "standard-lark" && subtractDecls.size > 0) {
-		priorityExact = false
-		const sortedOverlapped = [...subtractDecls.keys()].toSorted((a, b) => a - b)
-		for (const declI of sortedOverlapped) {
-			const meta = tokens.allTokens[declI]
-			if (meta !== undefined) {
-				problems.push({
-					_tag: "UnsupportedPriorityOverlap",
-					kind: recoverKind<K>(meta.name),
-					dialect
-				})
-			}
-		}
-	}
+	const priorityExact = true
 
 	// ---- Theorem 2: Token-Gluing Freedom & Universal-Separator WS+ Auto-Fix ----
 	const { adjMatrix, expectedSets } = computeAdjacencyAndExpectedSets(
@@ -452,7 +437,7 @@ export function certifyLexicalEquivalence<K extends string>(
 
 	// ---- Theorem 3: 1-Byte Non-Backtracking Rollback Freedom ----
 	let rollbackFree = true
-	if (dialect !== "hadal") {
+	if (dialect !== "hadal-lark") {
 		const reportedRollback = new Set<string>()
 		for (let a = 0; a < numKinds; a += 1) {
 			const metaA = tokens.parseTokens[a]

@@ -40,22 +40,26 @@ function runHadalOracle(lark: string, inputs: readonly string[], tape = false): 
 	return JSON.parse(line) as OracleResponse
 }
 
-/** Reference post-order HDT1 tape evaluator proving `LarkTapeMap` 1-to-1 soundness against live hadal tapes. */
+/** Reference post-order self-contained HDT1 tape evaluator proving `LarkTapeMap` 1-to-1 soundness against live hadal tapes. */
 function evalHdt1WithTapeMap(
 	ir: CompiledIR,
 	tapeMap: LarkTapeMap,
-	inputText: string,
+	expectedInputText: string,
 	tapeBase64: string
 ): unknown {
-	const inputBytes = Buffer.from(inputText, "utf8")
 	const buf = Buffer.from(tapeBase64, "base64")
 	expect(buf.subarray(0, 4).toString("ascii")).toBe("HDT1")
 	expect(buf.readUInt32LE(4) & 1).toBe(1)
 	const count = buf.readUInt32LE(40)
+	const textByteLen = buf.readUInt32LE(44)
+	const eventsEnd = 48 + count * 16
+	expect(buf.length).toBe(eventsEnd + textByteLen)
+	const inputBytes = buf.subarray(eventsEnd, eventsEnd + textByteLen)
+	expect(inputBytes.toString("utf8")).toBe(expectedInputText)
 	const stack: unknown[] = []
 
 	for (let i = 0; i < count; i += 1) {
-		const off = 44 + i * 16
+		const off = 48 + i * 16
 		const w0 = buf.readUInt32LE(off)
 		const w1 = buf.readUInt32LE(off + 4)
 		const start = buf.readUInt32LE(off + 8)
@@ -99,7 +103,7 @@ function evalHdt1WithTapeMap(
 }
 
 describe("T-LARK-SYNTAX — OpenAI-upstream / hadal Lark structure, mangling, determinism & tapeMap", () => {
-	it("emits identical OpenAI-upstream syntax for openai-lark and hadal with valid mangling and exact SHA-256", () => {
+	it("emits identical OpenAI-upstream syntax for openai-lark and hadal-lark with valid mangling and exact SHA-256", () => {
 		const T = tokens({
 			Num: /[0-9]+/u,
 			Plus: /\+/u,
@@ -130,7 +134,7 @@ describe("T-LARK-SYNTAX — OpenAI-upstream / hadal Lark structure, mangling, de
 		const rOpenAi = emitLark<(typeof T.kinds)[number], number>(ir, "expr", {
 			dialect: "openai-lark"
 		})
-		const rHadal = emitLark<(typeof T.kinds)[number], number>(ir, "expr", { dialect: "hadal" })
+		const rHadal = emitLark<(typeof T.kinds)[number], number>(ir, "expr", { dialect: "hadal-lark" })
 
 		expect(rOpenAi._tag).toBe("Ok")
 		expect(rHadal._tag).toBe("Ok")
@@ -235,7 +239,7 @@ describe("T-LARK-SYNTAX — OpenAI-upstream / hadal Lark structure, mangling, de
 			plan: Plan
 		}))
 		const ir = buildCompiledIR(g)
-		const res = emitLark(ir, "plan", { dialect: "hadal" })
+		const res = emitLark(ir, "plan", { dialect: "hadal-lark" })
 		expect(res._tag).toBe("Ok")
 		if (res._tag !== "Ok") return
 		expect(res.artifact.guarantees.isJsonIsomorphic).toBe(true)
@@ -251,16 +255,17 @@ describe("T-LARK-SYNTAX — OpenAI-upstream / hadal Lark structure, mangling, de
 			additionalProperties: false
 		})
 
-		// `standard-lark` must NOT emit `%json`
-		const stdRes = emitLark(ir, "plan", {
-			dialect: "standard-lark",
+		// `emitEmbeddedJson: false` disables `%json` emission
+		const noJsonRes = emitLark(ir, "plan", {
+			dialect: "openai-lark",
+			emitEmbeddedJson: false,
 			gluingStrategy: "allow-unsafe"
 		})
-		expect(stdRes._tag).toBe("Ok")
-		if (stdRes._tag === "Ok") {
-			expect(stdRes.artifact.grammar).not.toContain("%json")
-			expect(stdRes.artifact.guarantees.isJsonIsomorphic).toBe(true)
-			expect(stdRes.artifact.jsonSchema).toBeDefined()
+		expect(noJsonRes._tag).toBe("Ok")
+		if (noJsonRes._tag === "Ok") {
+			expect(noJsonRes.artifact.grammar).not.toContain("%json")
+			expect(noJsonRes.artifact.guarantees.isJsonIsomorphic).toBe(true)
+			expect(noJsonRes.artifact.jsonSchema).toBeDefined()
 		}
 
 		if (HAS_HADAL_ORACLE) {
@@ -317,7 +322,7 @@ describe("T-LARK-REGEX — Portable normalized CharClass emission & shared large
 		}))
 
 		const ir = buildCompiledIR(g)
-		const res = emitLark(ir, "root", { dialect: "hadal" })
+		const res = emitLark(ir, "root", { dialect: "hadal-lark" })
 		expect(res._tag).toBe("Ok")
 		if (res._tag !== "Ok") return
 
@@ -361,7 +366,7 @@ describe("T-LARK-REGEX — Portable normalized CharClass emission & shared large
 			): void => {
 				const ts = tokens({ Tok: spec })
 				const gr = grammar(ts).define<{ root: unknown }>((b) => ({ root: b.tok("Tok") }))
-				const out = emitLark(buildCompiledIR(gr), "root", { dialect: "hadal" })
+				const out = emitLark(buildCompiledIR(gr), "root", { dialect: "hadal-lark" })
 				expect(out._tag).toBe("Ok")
 				if (out._tag !== "Ok") return
 				const o = runHadalOracle(out.artifact.grammar, [...accepts, ...rejects], false)
@@ -420,7 +425,7 @@ describe("T-LARK-REGEX — Portable normalized CharClass emission & shared large
 			root: alt(b.tok("Ident1"), b.tok("Ident2"))
 		}))
 		const ir = buildCompiledIR(g)
-		const res = emitLark(ir, "root", { dialect: "hadal" })
+		const res = emitLark(ir, "root", { dialect: "hadal-lark" })
 		expect(res._tag).toBe("Ok")
 		if (res._tag !== "Ok") return
 
@@ -496,7 +501,7 @@ describe("Precedence DAG, nonAssoc, notFollowedBy, Priority Subtraction, Gluing 
 		}))
 
 		const ir = buildCompiledIR(g)
-		const res = emitLark(ir, "expr", { dialect: "hadal" })
+		const res = emitLark(ir, "expr", { dialect: "hadal-lark" })
 		expect(res._tag).toBe("Ok")
 		if (res._tag !== "Ok") return
 
@@ -584,7 +589,7 @@ describe("Precedence DAG, nonAssoc, notFollowedBy, Priority Subtraction, Gluing 
 			}
 		)
 
-		const dagRes = emitLark(buildCompiledIR(dagGrammar), "expr", { dialect: "hadal" })
+		const dagRes = emitLark(buildCompiledIR(dagGrammar), "expr", { dialect: "hadal-lark" })
 		expect(dagRes._tag).toBe("Ok")
 		if (dagRes._tag === "Ok" && HAS_HADAL_ORACLE) {
 			const oracle = runHadalOracle(
@@ -630,7 +635,7 @@ describe("Precedence DAG, nonAssoc, notFollowedBy, Priority Subtraction, Gluing 
 		}))
 
 		const ifIr = buildCompiledIR(ifGrammar)
-		const ifRes = emitLark(ifIr, "stmt", { dialect: "hadal" })
+		const ifRes = emitLark(ifIr, "stmt", { dialect: "hadal-lark" })
 		expect(ifRes._tag).toBe("Ok")
 		if (ifRes._tag === "Ok") {
 			expect(ifRes.artifact.guarantees.precedenceExact).toBe(true)
@@ -665,7 +670,7 @@ describe("Precedence DAG, nonAssoc, notFollowedBy, Priority Subtraction, Gluing 
 		}
 	})
 
-	it("Theorem 1: subtracts only overlapping higher-priority tokens via & ~(...) and rejects overlaps in standard-lark / overlap:true", () => {
+	it("Theorem 1: subtracts only overlapping higher-priority tokens via & ~(...) and rejects overlap:true", () => {
 		const T = tokens({
 			If: /if/u,
 			Else: /else/u,
@@ -678,7 +683,7 @@ describe("Precedence DAG, nonAssoc, notFollowedBy, Priority Subtraction, Gluing 
 			stmt: alt(seq(b.tok("If"), b.tok("Ident")), seq(b.tok("Else"), b.tok("Num")))
 		}))
 		const ir = buildCompiledIR(g)
-		const res = emitLark(ir, "stmt", { dialect: "hadal" })
+		const res = emitLark(ir, "stmt", { dialect: "hadal-lark" })
 		expect(res._tag).toBe("Ok")
 		if (res._tag !== "Ok") return
 
@@ -686,15 +691,12 @@ describe("Precedence DAG, nonAssoc, notFollowedBy, Priority Subtraction, Gluing 
 		expect(res.artifact.grammar).toContain("T_IDENT: /[a-z]+/ & ~(T_IF | T_ELSE)")
 		expect(res.artifact.guarantees.priorityExact).toBe(true)
 
-		// `standard-lark` lacks `&` / `~` -> reports UnsupportedPriorityOverlap
-		const stdRes = emitLark(ir, "stmt", { dialect: "standard-lark" })
-		expect(stdRes._tag).toBe("Err")
-		if (stdRes._tag === "Err") {
-			expect(stdRes.problems).toContainEqual({
-				_tag: "UnsupportedPriorityOverlap",
-				kind: "Ident",
-				dialect: "standard-lark"
-			})
+		// `openai-lark` supports the exact same `& ~(...)` subtraction!
+		const oaiRes = emitLark(ir, "stmt", { dialect: "openai-lark" })
+		expect(oaiRes._tag).toBe("Ok")
+		if (oaiRes._tag === "Ok") {
+			expect(oaiRes.artifact.grammar).toBe(res.artifact.grammar)
+			expect(oaiRes.artifact.guarantees.priorityExact).toBe(true)
 		}
 
 		// Schrödinger `overlap: true` token that co-accepts -> UnsupportedOverlapToken
@@ -730,7 +732,7 @@ describe("Precedence DAG, nonAssoc, notFollowedBy, Priority Subtraction, Gluing 
 		const ir = buildCompiledIR(g)
 
 		// 1. Default `"auto-separate"` inserts `ws_req` (WS+) and omits `%ignore`!
-		const autoRes = emitLark(ir, "stmt", { dialect: "hadal" })
+		const autoRes = emitLark(ir, "stmt", { dialect: "hadal-lark" })
 		expect(autoRes._tag).toBe("Ok")
 		if (autoRes._tag !== "Ok") return
 		expect(autoRes.artifact.guarantees.gluingFree).toBe(true)
@@ -775,7 +777,7 @@ describe("Precedence DAG, nonAssoc, notFollowedBy, Priority Subtraction, Gluing 
 		}
 
 		// 2. `gluingStrategy: "strict"` fails with `reason: "strict_mode"`
-		const strictRes = emitLark(ir, "stmt", { dialect: "hadal", gluingStrategy: "strict" })
+		const strictRes = emitLark(ir, "stmt", { dialect: "hadal-lark", gluingStrategy: "strict" })
 		expect(strictRes._tag).toBe("Err")
 		if (strictRes._tag === "Err") {
 			expect(strictRes.problems[0]?._tag).toBe("TokenGluingUnavoidable")
@@ -785,7 +787,10 @@ describe("Precedence DAG, nonAssoc, notFollowedBy, Priority Subtraction, Gluing 
 		}
 
 		// 3. `gluingStrategy: "allow-unsafe"` emits `%ignore` with `gluingFree: false` + `UnsafeGluing`
-		const unsafeRes = emitLark(ir, "stmt", { dialect: "hadal", gluingStrategy: "allow-unsafe" })
+		const unsafeRes = emitLark(ir, "stmt", {
+			dialect: "hadal-lark",
+			gluingStrategy: "allow-unsafe"
+		})
 		expect(unsafeRes._tag).toBe("Ok")
 		if (unsafeRes._tag === "Ok") {
 			expect(unsafeRes.artifact.guarantees.gluingFree).toBe(false)
@@ -831,7 +836,7 @@ describe("Precedence DAG, nonAssoc, notFollowedBy, Priority Subtraction, Gluing 
 		}
 	})
 
-	it("Theorem 3: detects RollbackHazard on 12.foo (Num/Float/Dot/Ident) under openai-lark and clears under hadal", () => {
+	it("Theorem 3: detects RollbackHazard on 12.foo (Num/Float/Dot/Ident) under openai-lark and clears under hadal-lark", () => {
 		const T = tokens({
 			Float: /[0-9]+\.[0-9]+/u,
 			Num: /[0-9]+/u,
@@ -879,8 +884,8 @@ describe("Precedence DAG, nonAssoc, notFollowedBy, Priority Subtraction, Gluing 
 			}
 		}
 
-		// Under `hadal`: bounded last-accept rollback => `rollbackFree: true`!
-		const hadalRes = emitLark(ir, "expr", { dialect: "hadal" })
+		// Under `hadal-lark`: bounded last-accept rollback => `rollbackFree: true`!
+		const hadalRes = emitLark(ir, "expr", { dialect: "hadal-lark" })
 		expect(hadalRes._tag).toBe("Ok")
 		if (hadalRes._tag === "Ok") {
 			expect(hadalRes.artifact.guarantees.rollbackFree).toBe(true)
@@ -903,7 +908,7 @@ describe("T-LARK-BUDGETS — Pre-flight budget errors and >85% headroom warnings
 		}))
 		const ir = buildCompiledIR(g)
 
-		const baseline = emitLark(ir, "root", { dialect: "hadal" })
+		const baseline = emitLark(ir, "root", { dialect: "hadal-lark" })
 		expect(baseline._tag).toBe("Ok")
 		if (baseline._tag !== "Ok") return
 		const usedBytes = baseline.artifact.stats.bytes
@@ -911,7 +916,7 @@ describe("T-LARK-BUDGETS — Pre-flight budget errors and >85% headroom warnings
 
 		// Tight `maxBytes` triggers BudgetExceeded
 		const tooBigBytes = emitLark(ir, "root", {
-			dialect: "hadal",
+			dialect: "hadal-lark",
 			maxBytes: 10,
 			compact: false
 		})
@@ -928,7 +933,7 @@ describe("T-LARK-BUDGETS — Pre-flight budget errors and >85% headroom warnings
 		// `maxBytes` where used is ~90% triggers BudgetHeadroomLow (no error)
 		const headroomLimit = Math.ceil(usedBytes / 0.9)
 		const headroomBytes = emitLark(ir, "root", {
-			dialect: "hadal",
+			dialect: "hadal-lark",
 			maxBytes: headroomLimit,
 			compact: false
 		})
@@ -944,7 +949,7 @@ describe("T-LARK-BUDGETS — Pre-flight budget errors and >85% headroom warnings
 
 		// Tight `maxDefinitions` triggers BudgetExceeded
 		const tooManyDefs = emitLark(ir, "root", {
-			dialect: "hadal",
+			dialect: "hadal-lark",
 			maxDefinitions: usedDefs - 1,
 			compact: false
 		})
@@ -962,7 +967,7 @@ describe("T-LARK-BUDGETS — Pre-flight budget errors and >85% headroom warnings
 		const defHeadroomLimit = Math.ceil(usedDefs / 0.9)
 		if (usedDefs > defHeadroomLimit * 0.85 && usedDefs <= defHeadroomLimit) {
 			const defWarn = emitLark(ir, "root", {
-				dialect: "hadal",
+				dialect: "hadal-lark",
 				maxDefinitions: defHeadroomLimit,
 				compact: false
 			})
@@ -989,7 +994,7 @@ describe("T-LARK-BUDGETS — Pre-flight budget errors and >85% headroom warnings
 		const gBigRegex = grammar(TBigRegex).define<{ root: unknown }>((b) => ({
 			root: b.tok("Big")
 		}))
-		const bigRegexRes = emitLark(buildCompiledIR(gBigRegex), "root", { dialect: "hadal" })
+		const bigRegexRes = emitLark(buildCompiledIR(gBigRegex), "root", { dialect: "hadal-lark" })
 		expect(bigRegexRes._tag).toBe("Err")
 		if (bigRegexRes._tag === "Err") {
 			const p = bigRegexRes.problems.find(
@@ -1009,7 +1014,7 @@ describe("T-LARK-BUDGETS — Pre-flight budget errors and >85% headroom warnings
 		const gManyStates = grammar(TManyStates).define<{ root: unknown }>((b) => ({
 			root: b.tok("Deep")
 		}))
-		const manyStatesRes = emitLark(buildCompiledIR(gManyStates), "root", { dialect: "hadal" })
+		const manyStatesRes = emitLark(buildCompiledIR(gManyStates), "root", { dialect: "hadal-lark" })
 		expect(manyStatesRes._tag).toBe("Err")
 		if (manyStatesRes._tag === "Err") {
 			const p = manyStatesRes.problems.find(
@@ -1038,7 +1043,7 @@ describe("T-LARK-BUDGETS — Pre-flight budget errors and >85% headroom warnings
 				}
 			}
 		)
-		const ambRes = emitLark(buildCompiledIR(gAmb), "root", { dialect: "hadal" })
+		const ambRes = emitLark(buildCompiledIR(gAmb), "root", { dialect: "hadal-lark" })
 		expect(ambRes._tag).toBe("Ok")
 		if (ambRes._tag === "Ok") {
 			expect(ambRes.artifact.warnings).toContainEqual({
