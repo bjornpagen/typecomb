@@ -1,0 +1,18 @@
+{
+	"$schema": "./node_modules/oxfmt/configuration_schema.json",
+	"useTabs": true,
+	"tabWidth": 2,
+	"printWidth": 100,
+	"semi": false,
+	"singleQuote": false,
+	"quoteProps": "as-needed",
+	"trailingComma": "none",
+	"arrowParens": "always",
+	"bracketSpacing": true,
+	"embeddedLanguageFormatting": "off",
+	"sortImports": {
+		"newlinesBetween": false,
+		"partitionByNewline": true
+	},
+	"ignorePatterns": ["dist/**", "node_modules/**", "src/lex/unicode-tables.ts"]
+}

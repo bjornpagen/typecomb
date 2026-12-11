@@ -1,0 +1,53 @@
+{
+	"name": "typecomb",
+	"version": "2.0.0",
+	"description": "Total, multi-tier typed parser combinators over a general context-free parsing engine, with symbolic Boolean derivative lexing, A*+CPCT+ recovery, lossless Red-Green CSTs, and certified Lark serialization for hadal / OpenAI grammar-constrained decoding.",
+	"license": "0BSD",
+	"files": [
+		"dist",
+		"README.md",
+		"LICENSE"
+	],
+	"type": "module",
+	"sideEffects": false,
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"default": "./dist/index.js"
+		},
+		"./hadal": {
+			"types": "./dist/hadal/index.d.ts",
+			"default": "./dist/hadal/index.js"
+		}
+	},
+	"scripts": {
+		"build": "tsc -p tsconfig.build.json",
+		"typecheck": "tsc -p tsconfig.json --noEmit",
+		"lint": "oxlint --config oxlint.config.ts src test scripts bench",
+		"format": "oxfmt --check .",
+		"format:write": "oxfmt .",
+		"test": "vitest run",
+		"test:watch": "vitest",
+		"bench": "vitest bench --run",
+		"check": "pnpm typecheck && pnpm lint && pnpm format && pnpm test"
+	},
+	"devDependencies": {
+		"@types/node": "26.6.12",
+		"fast-check": "4.11.0",
+		"oxfmt": "0.82.0",
+		"oxlint": "1.97.0",
+		"typescript": "7.0.2",
+		"vitest": "5.1.2"
+	},
+	"devEngines": {
+		"runtime": {
+			"name": "node",
+			"version": ">=26",
+			"onFail": "error"
+		}
+	},
+	"engines": {
+		"node": ">=26.0.0"
+	},
+	"packageManager": "pnpm@12.21.0"
+}
