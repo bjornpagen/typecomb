@@ -21,6 +21,7 @@
 		}
 	},
 	"scripts": {
+		"prepare": "pnpm build",
 		"build": "tsc -p tsconfig.build.json",
 		"typecheck": "tsc -p tsconfig.json --noEmit",
 		"lint": "oxlint --config oxlint.config.ts src test scripts bench",
