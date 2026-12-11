@@ -1969,6 +1969,90 @@ describe.skipIf(!HadalOracle.isAvailable())(
 					["b", "a y", "b x y", "x", ""]
 				)
 			})
+
+			it("Mixed gluing boundary & multi-skip ws_req (`-4`, `not x`, `\\pm x`, `x \\, y`) preserves 100% exact HDT1 parity", async () => {
+				const TMixed = tokens({
+					Space: { pattern: /[ \t]+/u, skip: true },
+					TexSp: { pattern: /\\(?:,|quad)/u, skip: true },
+					Pm: /\\pm/u,
+					Not: /not/u,
+					Minus: /-/u,
+					Plus: /\+/u,
+					Num: /[0-9]+/u,
+					Ident: /[a-z]+/u,
+					UnknownCmd: /\\[a-z]+/u
+				})
+
+				type MixAst =
+					| { readonly tag: "num"; readonly v: string; readonly span: Span }
+					| { readonly tag: "id"; readonly v: string; readonly span: Span }
+					| {
+							readonly tag: "unary"
+							readonly op: string
+							readonly arg: MixAst
+							readonly span: Span
+					  }
+					| {
+							readonly tag: "bin"
+							readonly op: string
+							readonly l: MixAst
+							readonly r: MixAst
+							readonly span: Span
+					  }
+
+				const g = grammar(TMixed).define<{ expr: MixAst }>((b) => ({
+					expr: branches(
+						prec.left(
+							1,
+							seq(
+								b.ref("expr"),
+								alt(b.tok("Plus"), b.tok("Minus"), b.tok("Pm")),
+								b.ref("expr")
+							).map(([l, op, r], span): MixAst => ({ tag: "bin", op: op.text, l, r, span }))
+						),
+						prec.right(
+							2,
+							seq(alt(b.tok("Minus"), b.tok("Pm"), b.tok("Not")), b.ref("expr")).map(
+								([op, arg], span): MixAst => ({ tag: "unary", op: op.text, arg, span })
+							)
+						),
+						b.tok("Num").map((t, span): MixAst => ({ tag: "num", v: t.text, span })),
+						b.tok("Ident").map((t, span): MixAst => ({ tag: "id", v: t.text, span }))
+					)
+				}))
+
+				const ir = buildCompiledIR(g)
+				const art = await assertFullTapeParity<
+					(typeof TMixed.kinds)[number],
+					{ expr: MixAst },
+					"expr",
+					"Space" | "TexSp"
+				>(
+					oracle,
+					TMixed,
+					ir,
+					"expr",
+					[
+						"-4",
+						"-x",
+						"1+2",
+						"a-b",
+						"not x",
+						"not 4",
+						"notx",
+						"\\pm 4",
+						"\\pm4",
+						"\\pm x",
+						"\\pm\\, x",
+						"a \\pm b",
+						"a\\pm\\, b",
+						"not -4",
+						"-not x"
+					],
+					["\\pmx", "\\pm\\quadx", "not\\quadx", "\\foo"]
+				)
+				expect(art.guarantees.certifiedExact).toBe(true)
+			})
 		})
 	}
 )

@@ -37,6 +37,10 @@ export interface LexEquivResult<K extends string> {
 	readonly gluingMatrix: Uint8Array
 	/** Skip token `declIndex`es satisfying the Universal Separator Theorem when `!useIgnoreDirective`. */
 	readonly universalSepDecls: readonly number[]
+	/** Skip token `declIndex`es that never glue with any left token of a gluing pair. */
+	readonly leftSafeSkipDecls: readonly number[]
+	/** Skip token `declIndex`es that never glue with any right token of a gluing pair. */
+	readonly rightSafeSkipDecls: readonly number[]
 	/** All skip token `declIndex`es in declaration order (empty when pure embedded JSON). */
 	readonly allSkipDecls: readonly number[]
 }
@@ -349,6 +353,8 @@ export function certifyLexicalEquivalence<K extends string>(
 	let gluingFree = true
 	let useIgnoreDirective = allSkipDecls.length > 0
 	const universalSepDecls: number[] = []
+	const leftSafeSkipDecls: number[] = []
+	const rightSafeSkipDecls: number[] = []
 
 	if (gluingPairs.length > 0) {
 		if (gluingStrategy === "strict") {
@@ -396,19 +402,22 @@ export function certifyLexicalEquivalence<K extends string>(
 					const skip = tokens.skipTokens[si]
 					if (skip === undefined) continue
 					if (shadowedNames.has(skip.name)) continue
-					let isUniversal = true
+					let leftSafe = true
+					let rightSafe = true
 					for (let pi = 0; pi < gluingPairs.length; pi += 1) {
 						const pair = gluingPairs[pi]
 						if (pair === undefined) continue
-						if (
-							tokens.checkGluing(pair.leftMeta.declIndex, skip.declIndex) !== null ||
-							tokens.checkGluing(skip.declIndex, pair.rightMeta.declIndex) !== null
-						) {
-							isUniversal = false
-							break
+						if (tokens.checkGluing(pair.leftMeta.declIndex, skip.declIndex) !== null) {
+							leftSafe = false
 						}
+						if (tokens.checkGluing(skip.declIndex, pair.rightMeta.declIndex) !== null) {
+							rightSafe = false
+						}
+						if (!leftSafe && !rightSafe) break
 					}
-					if (isUniversal) {
+					if (leftSafe) leftSafeSkipDecls.push(skip.declIndex)
+					if (rightSafe) rightSafeSkipDecls.push(skip.declIndex)
+					if (leftSafe && rightSafe) {
 						universalSepDecls.push(skip.declIndex)
 					}
 				}
@@ -451,6 +460,8 @@ export function certifyLexicalEquivalence<K extends string>(
 			const rowOff = a * numKinds
 			for (let b = 0; b < numKinds; b += 1) {
 				if (adjMatrix[rowOff + b] === 0) continue
+				// If explicit `ws_req` already separates (a, b), `a` is never directly followed by `b`.
+				if (gluingFree && !useIgnoreDirective && gluingMatrix[rowOff + b] === 1) continue
 				const metaB = tokens.parseTokens[b]
 				if (metaB === undefined) continue
 				for (let ei = 0; ei < expectedSets.length; ei += 1) {
@@ -495,6 +506,8 @@ export function certifyLexicalEquivalence<K extends string>(
 		subtractDecls,
 		gluingMatrix,
 		universalSepDecls,
+		leftSafeSkipDecls,
+		rightSafeSkipDecls,
 		allSkipDecls
 	}
 }
