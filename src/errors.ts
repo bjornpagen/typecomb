@@ -94,6 +94,18 @@ export type GrammarWarning<K extends string = string> =
 			readonly tokens: readonly K[]
 			readonly witnessCount: number
 	  }
+	| {
+			/**
+			 * `analyze({ checkAmbiguity: true })` could neither prove the entry unambiguous (it is not
+			 * certified deterministic and the SLR(1) NU-filter left a residual) nor find a witness
+			 * within the search bounds. CFG ambiguity is undecidable, so this is not a proof of
+			 * unambiguity: an ambiguous witness may be longer or farther than the search reached.
+			 */
+			readonly _tag: "AmbiguityUnproven"
+			readonly entry: string
+			readonly maxWitnessLength: number
+			readonly maxSearchSteps: number
+	  }
 
 export function formatGrammarProblem(p: GrammarProblem): string {
 	switch (p._tag) {

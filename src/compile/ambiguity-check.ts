@@ -711,6 +711,8 @@ interface VerifiedWitness {
  * 1. AmbiDexter LR(0)/SLR(1) NU-filter eliminates provably unambiguous entries and productions.
  * 2. SinBAD bounded BFS + seeded xorshift32 randomized derivation witness search verifies every
  *    candidate through `runBatchGllArena`, emitting zero-false-positive `AmbiguityWitness` warnings.
+ * An entry neither proven by (1) nor refuted by (2) gets `AmbiguityUnproven`: a bounded search that
+ * finds nothing is not a proof, and must not read as one.
  */
 export function checkAmbiguities<K extends string = string>(
 	ir: CompiledIR,
@@ -988,7 +990,9 @@ export function checkAmbiguities<K extends string = string>(
 			}
 		}
 
-		if (bestWitness !== null) {
+		if (bestWitness === null) {
+			warnings.push({ _tag: "AmbiguityUnproven", entry, maxWitnessLength, maxSearchSteps })
+		} else {
 			const tokenNames: K[] = []
 			for (let i = 0; i < bestWitness.kinds.length; i += 1) {
 				const k = bestWitness.kinds[i]

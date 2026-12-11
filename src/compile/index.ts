@@ -99,6 +99,9 @@ function narrowWarnings<K extends string>(
 					witness: w.witness
 				})
 				break
+			case "AmbiguityUnproven":
+				out.push(w)
+				break
 			case "AmbiguityWitness":
 				out.push({
 					_tag: "AmbiguityWitness",

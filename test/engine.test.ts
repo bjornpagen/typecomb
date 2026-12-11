@@ -1270,6 +1270,66 @@ describe("T-AMBIG-ANALYZE & T-CERTIFY: Hybrid AmbiDexter + SinBAD ambiguity chec
 		ws: { pattern: /\s+/u, skip: true }
 	})
 
+	it("reports AmbiguityUnproven, never silence, when the bounded search neither proves nor refutes", () => {
+		// Ambiguous only on inputs of 17 tokens: s -> p^15 y | p^15 z, y -> a a, z -> a a.
+		// The witness is longer than the default search bound, so the check cannot find it.
+		const LongG = grammar(T).define<{ s: string; y: string; z: string }>((g) => ({
+			s: alt(
+				seq(
+					g.tok("a"),
+					g.tok("a"),
+					g.tok("a"),
+					g.tok("a"),
+					g.tok("a"),
+					g.tok("a"),
+					g.tok("a"),
+					g.tok("a"),
+					g.tok("a"),
+					g.tok("a"),
+					g.tok("a"),
+					g.tok("a"),
+					g.tok("a"),
+					g.tok("a"),
+					g.tok("a"),
+					g.ref("y")
+				).map(() => "y"),
+				seq(
+					g.tok("a"),
+					g.tok("a"),
+					g.tok("a"),
+					g.tok("a"),
+					g.tok("a"),
+					g.tok("a"),
+					g.tok("a"),
+					g.tok("a"),
+					g.tok("a"),
+					g.tok("a"),
+					g.tok("a"),
+					g.tok("a"),
+					g.tok("a"),
+					g.tok("a"),
+					g.tok("a"),
+					g.ref("z")
+				).map(() => "z")
+			),
+			y: seq(g.tok("b"), g.tok("b")).map(() => "y"),
+			z: seq(g.tok("b"), g.tok("b")).map(() => "z")
+		}))
+		const longIr = buildCompiledIR(LongG)
+		const kinds = [...Array.from({ length: 15 }, () => "a"), "b", "b"]
+		expect(parseTokens(longIr, "s", makeTokensFromKinds(kinds), kinds.length)._tag).toBe(
+			"Ambiguous"
+		)
+		const longWarn = checkAmbiguities(longIr)
+		expect(longWarn).toContainEqual({
+			_tag: "AmbiguityUnproven",
+			entry: "s",
+			maxWitnessLength: 16,
+			maxSearchSteps: 2000
+		})
+		expect(longWarn.some((w) => w._tag === "AmbiguityWitness")).toBe(false)
+	})
+
 	it("finds zero-false-positive minimal AmbiguityWitnesses on ambiguous grammars and zero on deterministic grammars", () => {
 		// 1. Unambiguous Calc -> certified deterministic, zero witnesses
 		const UnambigG = grammar(T).define<{ expr: number }>((g) => ({

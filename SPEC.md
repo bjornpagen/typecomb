@@ -1189,12 +1189,19 @@ export type GrammarWarning<K extends string = string> =
       readonly tokens: readonly K[]
       readonly witnessCount: number
     }
+  | {
+      readonly _tag: "AmbiguityUnproven"
+      readonly entry: string
+      readonly maxWitnessLength: number
+      readonly maxSearchSteps: number
+    }
 ```
 
 - **Default `analyze()` (fast, $O(|G|)$):** Emits `EmptyAmbiguity`, `UnreferencedRule`, `ShadowedToken` (from §3.2 DFA minimization), and `TokenGluingHazard` (pairs reachable consecutively in the grammar that can glue under global maximal munch — also vital for `toLark()` and future pretty-printing).
 - **Opt-in `analyze({ checkAmbiguity: true })` (AmbiDexter + SinBAD hybrid — Basten 2010/2011; Vasudevan & Tratt SLE 2013):**
   1. **Conservative NU-filter (AmbiDexter):** Build the LR(0)/SLR(1) automaton on the specialized CFG; iteratively mark and strip every item/production that cannot participate in any LR conflict cycle. Any entry whose residual grammar is empty is **provably unambiguous** in milliseconds.
   2. **Witness search (SinBAD):** On the residual unfiltered core, run short-sentence BFS (up to `maxWitnessLength`) followed by seeded randomized derivation generation, feeding each candidate token sequence into `typecomb`'s own engine (`parseTokens` / SPPF counter). Every reported `AmbiguityWitness` is a **100% verified, zero-false-positive minimal ambiguous token sequence**!
+  3. **Unproven entries are reported:** an entry that is not certified deterministic, keeps a residual after (1), and yields no witness within the bounds of (2) gets `AmbiguityUnproven`. CFG ambiguity is undecidable, so an empty search is not a proof; the warning keeps "no witness found" from reading as "unambiguous".
 
 ---
 
