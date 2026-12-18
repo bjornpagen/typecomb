@@ -3,12 +3,12 @@
 ||| Freestanding Wasm64 + SIMD128 `idris2ts` Kernel for `typecomb`.
 |||
 ||| 100% pure, `%default total`, zero `IO`, zero `AllocCaf`, zero Wasm imports.
-||| Exposes 5 closed `idris2ts` boundary operations over the `TGS1` binary
-||| grammar spec protocol and self-contained `"HDT1"` derivation tapes:
-|||   - `checkSpec`        : decode + compile lexer & syntax + tier/state info
+||| Exposes 5 closed `idris2ts` boundary operations over `TGS1` specs,
+||| precompiled flat `TGC1` artifacts, and self-contained `"HDT1"` tapes:
+|||   - `compileSpec`      : decode `TGS1` + compile DFA & syntax once -> `TGC1` binary
 |||   - `emitLarkFromSpec` : certified `openai-lark` / `hadal-lark` + SHA-256 + TapeMap
-|||   - `lexTokens`        : pure maximal-munch + lazy Reps DFA lexing
-|||   - `parseToHdt1`      : pure lex + GLL/Leo/SPPF parse -> bit-exact `"HDT1"` bytes
+|||   - `lexCompiled`      : zero-recompile flat `TGC1` DFA maximal-munch + lazy Reps lexing
+|||   - `parseCompiled`    : zero-recompile flat `TGC1` lex + Tier 0 LL(1)/Pratt VM (or Tier 1 GLL)
 |||   - `verifyHdt1Bytes`  : strict fail-closed `"HDT1"` magic/len/SHA-256/span verifier
 module Typecomb.Wasm.Kernel
 
@@ -20,6 +20,7 @@ import Data.Nat
 import Data.SnocList
 import Data.Vect
 import Linear.Packed
+import Linear.ST
 import Typecomb.Compile.Analyze
 import Typecomb.Compile.Ir
 import Typecomb.Core.BitMask
@@ -27,6 +28,7 @@ import Typecomb.Core.Error
 import Typecomb.Core.Finite
 import Typecomb.Core.Prec
 import Typecomb.Core.Syn
+import Typecomb.Engine.Det
 import Typecomb.Hadal.Tape
 import Typecomb.Lark.Emit
 import Typecomb.Lex.Dfa
@@ -39,14 +41,21 @@ import Typecomb.Lex.Rx
 ------------------------------------------------------------------------------
 
 public export
-record CompileInfo where
-  constructor MkCompileInfo
-  tier            : Bits8   -- 0=Tier0A_Fused, 1=Tier0B_Direct, 2=Tier1_Gll
+record CompiledSpec where
+  constructor MkCompiledSpec
+  tier            : Bits8       -- 0=Tier0A_Fused, 1=Tier0B_Direct, 2=Tier1_Gll
   isDeterministic : Bool
   nStates         : Bits32
   dfaStates       : Bits32
   dfaClasses      : Bits32
   hasNonAccCycle  : Bool
+  compiledBytes   : List Bits8  -- Precompiled 4-byte-aligned `TGC1` binary artifact
+
+public export
+record ParsedEvents where
+  constructor MkParsedEvents
+  flags  : Bits32
+  events : List Bits32          -- Flat 4-u32 quads: [tagId, aux, startByte, endByte, ...]
 
 public export
 record LarkBundle where
@@ -70,13 +79,13 @@ data KernelErr
   = ErrBadWire String
   | ErrGrammar String
   | ErrLex Bits32 Bits32 Bits32 Bits8
-  | ErrParse Bits32 String (List Bits32)
+  | ErrParse Bits32 Bits32 String (List Bits32)  -- startByte, endByte, message, expected
   | ErrAmbiguous Bits32 Bits32 Bits32
   | ErrLark String
   | ErrTape String
 
 ------------------------------------------------------------------------------
--- Pure Binary-Split Loop & Persistent AVL IntMap (Zero Nat Hot Loops)
+-- Pure Binary-Split Loops (Pure & ST) + Persistent AVL IntMap (Tier 1 GLL)
 ------------------------------------------------------------------------------
 
 whilePure : (bits : Nat) -> st -> (st -> Either res st) -> Either res st
@@ -85,6 +94,14 @@ whilePure (S b) st step =
   case whilePure b st step of
     Left done => Left done
     Right st1 => whilePure b st1 step
+
+whileST : (bits : Nat) -> st -> (st -> ST s (Either res st)) -> ST s (Either res st)
+whileST Z st step = step st
+whileST (S b) st step = do
+  r <- whileST b st step
+  case r of
+    Left done => pure (Left done)
+    Right st1 => whileST b st1 step
 
 data IntMap : Type -> Type where
   IMEmpty : IntMap a
@@ -152,7 +169,7 @@ imFoldAsc f acc (IMNode _ k v l r) =
   in imFoldAsc f acc2 r
 
 ------------------------------------------------------------------------------
--- Pure Cursor Decoders for `TGS1` Wire Protocol
+-- Pure Cursor Decoders & Little-Endian Byte Writers
 ------------------------------------------------------------------------------
 
 wireErr : ReadError -> KernelErr
@@ -185,6 +202,37 @@ readText c = do
     Left e  => Left (wireErr e)
     Right r => Right r
 
+readByteAt : Cursor -> Int -> Maybe Bits8
+readByteAt base pos =
+  case seek pos base of
+    Left _ => Nothing
+    Right c => case byte c of
+      Left _       => Nothing
+      Right (b, _) => Just b
+
+readU8At : Cursor -> Int -> Bits8
+readU8At base pos = fromMaybe 0 (readByteAt base pos)
+
+readU32At : Cursor -> Int -> Bits32
+readU32At base pos =
+  case seek pos base of
+    Left _ => 0
+    Right c => case little32 c of
+      Left _       => 0
+      Right (w, _) => w
+
+readI32At : Cursor -> Int -> Int
+readI32At base pos =
+  let w : Bits32 = readU32At base pos
+      i32 : Int32 = cast w
+  in cast i32
+
+readU64At : Cursor -> Int -> Bits64
+readU64At base pos =
+  let lo = readU32At base pos
+      hi = readU32At base (pos + 4)
+  in packU64 lo hi
+
 readExactVect : (n : Nat) -> (Cursor -> Either KernelErr (a, Cursor)) ->
                 Cursor -> Either KernelErr (Vect n a, Cursor)
 readExactVect Z _ c = Right ([], c)
@@ -199,6 +247,45 @@ readExactList Z _ acc c = Right (acc <>> [], c)
 readExactList (S k) dec acc c = do
   (x, c1) <- dec c
   readExactList k dec (acc :< x) c1
+
+pushU32LE : Bits32 -> SnocList Bits8 -> SnocList Bits8
+pushU32LE w acc =
+  acc :< cast (w .&. 0xff)
+      :< cast (prim__shr_Bits32 w 8  .&. 0xff)
+      :< cast (prim__shr_Bits32 w 16 .&. 0xff)
+      :< cast (prim__shr_Bits32 w 24 .&. 0xff)
+
+pushI32LE : Int -> SnocList Bits8 -> SnocList Bits8
+pushI32LE x acc =
+  let i32 : Int32 = cast x
+  in pushU32LE (cast i32) acc
+
+pushU64LE : Bits64 -> SnocList Bits8 -> SnocList Bits8
+pushU64LE w acc =
+  let lo : Bits32 = cast (w .&. 0xffffffff)
+      hi : Bits32 = cast (prim__shr_Bits64 w 32 .&. 0xffffffff)
+  in pushU32LE hi (pushU32LE lo acc)
+
+pushBytesList : List Bits8 -> SnocList Bits8 -> SnocList Bits8
+pushBytesList [] acc = acc
+pushBytesList (b :: bs) acc = pushBytesList bs (acc :< b)
+
+pad4Zeros : Int -> SnocList Bits8 -> (Int, SnocList Bits8)
+pad4Zeros n acc =
+  let rem = prim__and_Int n 3
+  in if rem == 0 then (n, acc)
+     else if rem == 1 then (n + 3, acc :< 0 :< 0 :< 0)
+     else if rem == 2 then (n + 2, acc :< 0 :< 0)
+     else (n + 1, acc :< 0)
+
+align4 : Int -> Int
+align4 n =
+  let rem = prim__and_Int n 3
+  in if rem == 0 then n else n + (4 - rem)
+
+------------------------------------------------------------------------------
+-- Pure `TGS1` Wire Protocol Decoder
+------------------------------------------------------------------------------
 
 readRx : Nat -> Cursor -> Either KernelErr (Rx, Cursor)
 readRx Z _ = Left (ErrBadWire "EncRx depth exceeded")
@@ -239,10 +326,12 @@ readRx (S fuel) c = do
 
 record DecTok where
   constructor MkDecTok
-  name    : String
-  role    : TokRole
-  overlap : Bool
-  rx      : Rx
+  name       : String
+  nameOff    : Int
+  nameLen    : Int
+  role       : TokRole
+  overlap    : Bool
+  rx         : Rx
 
 decodeRole : Bits8 -> Either KernelErr TokRole
 decodeRole 0 = Right Parse
@@ -256,13 +345,18 @@ decodeFlag01 label b = Left (ErrBadWire ("invalid " ++ label ++ " flag " ++ show
 
 readDecTok : Cursor -> Either KernelErr (DecTok, Cursor)
 readDecTok c = do
-  (nm, c1) <- readText c
-  (roleB, c2) <- readU8 c1
+  (nLenU32, c1) <- readU32 c
+  let nOff = position c1
+  let nLen : Int = cast nLenU32
+  (nm, c2) <- case utf8 nLenU32 c1 of
+                Left e  => Left (wireErr e)
+                Right r => Right r
+  (roleB, c3) <- readU8 c2
   role <- decodeRole roleB
-  (ovB, c3) <- readU8 c2
+  (ovB, c4) <- readU8 c3
   ov <- decodeFlag01 "token overlap" ovB
-  (rx, c4) <- readRx (cast (remaining c3)) c3
-  Right (MkDecTok nm role ov rx, c4)
+  (rx, c5) <- readRx (cast (remaining c4)) c4
+  Right (MkDecTok nm nOff nLen role ov rx, c5)
 
 decodeLayoutOp : Bits32 -> Either KernelErr LayoutOp
 decodeLayoutOp code =
@@ -284,6 +378,14 @@ decodeControlOp tag arg0 arg1 =
   else if tag == 4 then Right Hide
   else if tag == 5 then Right (EmitSide (cast arg0))
   else Left (ErrBadWire ("invalid ControlOp tag " ++ show tag))
+
+encodeControlOp : ControlOp -> (Bits8, Bits32, Bits8)
+encodeControlOp Commit           = (0, 0, 0)
+encodeControlOp (Layout lop)     = (1, cast (layoutOpToInt32 lop), 0)
+encodeControlOp (WithFlag f v)   = (2, cast f, if v then 1 else 0)
+encodeControlOp (Label l)        = (3, cast l, 0)
+encodeControlOp Hide             = (4, 0, 0)
+encodeControlOp (EmitSide s)     = (5, cast s, 0)
 
 collectWordToks : (nTok : Nat) -> (base : Nat) -> (word : Bits64) -> (left : Nat) ->
                   SnocList (TokId nTok) -> SnocList (TokId nTok)
@@ -538,55 +640,551 @@ compileDecodedGrammar ds dfa =
       in Left (ErrGrammar (renderGrammarProblem fmtTok (ruleNameLookup ds.ruleNames) prob))
 
 ------------------------------------------------------------------------------
--- Pure Maximal-Munch + Lazy Reps Lexer over `Linear.Packed`
+-- `TGC1` Precompiled Binary Format (Flat 4-Byte-Aligned DFA + Det/GLL Tables)
 ------------------------------------------------------------------------------
 
-record PureDfaState where
-  constructor MkPureDfaState
-  accKind : Int
-  isSkip  : Bool
-  inCycle : Bool
-  trans   : IntMap Int
+tgc1Magic : Bits32
+tgc1Magic = 0x31434754 -- LE "TGC1"
 
-record PureDfa where
-  constructor MkPureDfa
-  startState     : Int
-  hasNonAccCycle : Bool
-  byteClass      : Bits8 -> Bits8
-  states         : IntMap PureDfaState
+tgc1HeaderBytes : Int
+tgc1HeaderBytes = 40
 
-buildRowMap : (cls : Int) -> List Int16 -> IntMap Int -> IntMap Int
-buildRowMap _ [] mp = mp
-buildRowMap cls (t :: ts) mp =
-  let ti : Int = cast t
-      mp1 = if ti >= 0 then imInsert cls ti mp else mp
-  in buildRowMap (cls + 1) ts mp1
+tgc1ClassLutOff : Int
+tgc1ClassLutOff = 40
 
-splitRow : Nat -> List a -> (List a, List a)
-splitRow Z xs = ([], xs)
-splitRow _ [] = ([], [])
-splitRow (S k) (x :: xs) =
-  let (a, b) = splitRow k xs
-  in (x :: a, b)
+tgc1TransOff : Int
+tgc1TransOff = 296 -- 40 + 256
 
-buildPureDfaStates : {nTok : Nat} -> (dfa : CompiledDfa nTok) ->
-                     (sIdx : Int) -> List (Fin dfa.nStates) -> List Int16 ->
-                     IntMap PureDfaState -> IntMap PureDfaState
-buildPureDfaStates _ _ [] _ acc = acc
-buildPureDfaStates dfa sIdx (sf :: rest) flatTrans acc =
-  let (rowList, remTrans) = splitRow dfa.nClasses flatTrans
-      rowMap = buildRowMap 0 rowList IMEmpty
-      st = MkPureDfaState
-             (cast (index sf dfa.acceptKind))
-             (index sf dfa.acceptIsSkip)
-             (member sf dfa.inNonAccCycle)
-             rowMap
-  in buildPureDfaStates dfa (sIdx + 1) rest remTrans (imInsert sIdx st acc)
+tgc1DeadTrans : Bits32
+tgc1DeadTrans = 0xffffffff
 
-compilePureDfa : {nTok : Nat} -> CompiledDfa nTok -> PureDfa
-compilePureDfa dfa =
-  let stMap = buildPureDfaStates dfa 0 (allFinsList dfa.nStates) (toList dfa.trans) IMEmpty
-  in MkPureDfa dfa.startState dfa.hasNonAccCycle (byteClassOf dfa) stMap
+tierToBits8 : ExecTier -> Bits8
+tierToBits8 Tier0A_Fused  = 0
+tierToBits8 Tier0B_Direct = 1
+tierToBits8 Tier1_Gll     = 2
+
+-- Pack one DFA transition into 32 bits:
+--   0xffffffff => dead transition
+--   bits  0..14: nextState (0..32766)
+--   bit  15    : inNonAccCycle
+--   bit  16    : isAccepting
+--   bit  17    : isSkip
+--   bits 18..31: acceptKind (0..16383)
+packDfaCell : {nTok : Nat} -> (dfa : CompiledDfa nTok) -> Int16 -> Bits32
+packDfaCell dfa rawNxt =
+  let nxt : Int = cast rawNxt
+  in if nxt < 0
+       then tgc1DeadTrans
+       else case natToFin (cast nxt) dfa.nStates of
+              Nothing => tgc1DeadTrans
+              Just nf =>
+                let accK   : Int = cast (index nf dfa.acceptKind)
+                    isAcc  : Bits32 = if accK >= 0 then 0x10000 else 0
+                    isSkp  : Bits32 = if index nf dfa.acceptIsSkip then 0x20000 else 0
+                    inCyc  : Bits32 = if member nf dfa.inNonAccCycle then 0x8000 else 0
+                    accFld : Bits32 = if accK >= 0 then prim__shl_Bits32 (cast accK) 18 else 0
+                    stFld  : Bits32 = cast nxt .&. 0x7fff
+                in stFld .|. inCyc .|. isAcc .|. isSkp .|. accFld
+
+encodeClassLut : {nTok : Nat} -> CompiledDfa nTok -> SnocList Bits8 -> SnocList Bits8
+encodeClassLut dfa acc0 =
+  case whilePure 9 (the Int 0, acc0) step of
+    Left out       => out
+    Right (_, acc) => acc
+  where
+    step : (Int, SnocList Bits8) -> Either (SnocList Bits8) (Int, SnocList Bits8)
+    step (i, acc) =
+      if i >= 256 then Left acc
+      else Right (i + 1, acc :< byteClassOf dfa (cast i))
+
+encodeDfaTrans : {nTok : Nat} -> CompiledDfa nTok -> List Int16 -> SnocList Bits8 -> SnocList Bits8
+encodeDfaTrans _ [] acc = acc
+encodeDfaTrans dfa (t :: ts) acc = encodeDfaTrans dfa ts (pushU32LE (packDfaCell dfa t) acc)
+
+copyRawSlice : Cursor -> Int -> Int -> SnocList Bits8 -> SnocList Bits8
+copyRawSlice srcBase off len acc0 =
+  case whilePure 20 (the Int 0, acc0) step of
+    Left out       => out
+    Right (_, acc) => acc
+  where
+    step : (Int, SnocList Bits8) -> Either (SnocList Bits8) (Int, SnocList Bits8)
+    step (i, acc) =
+      if i >= len then Left acc
+      else Right (i + 1, acc :< readU8At srcBase (off + i))
+
+encodeTokNames : Cursor -> List DecTok -> Int -> SnocList Bits8 -> (Int, SnocList Bits8)
+encodeTokNames _ [] cnt acc = pad4Zeros cnt acc
+encodeTokNames specBase (dt :: rest) cnt acc =
+  let acc1 = pushU32LE (cast dt.nameLen) acc
+      acc2 = copyRawSlice specBase dt.nameOff dt.nameLen acc1
+  in encodeTokNames specBase rest (cnt + 4 + dt.nameLen) acc2
+
+-- Populate dense flat Int arrays via `Linear.ST` for O(1) TGC1 Det serialization.
+stFillIntPairs : STArray s n Int -> List (Int, Int) -> ST s ()
+stFillIntPairs _ [] = pure ()
+stFillIntPairs arr ((idx, val) :: rest) = do
+  writeSTArrayNat arr (cast idx) val
+  stFillIntPairs arr rest
+
+stFillBranchMetas : STArray s nb Int -> STArray s nb Int -> STArray s nb Int ->
+                    STArray s na Bits8 -> STArray s na Int -> Int ->
+                    List CompiledBranchMeta -> ST s ()
+stFillBranchMetas _ _ _ _ _ _ [] = pure ()
+stFillBranchMetas brStart brTrail ledLeft admits origTr maxOrig (m :: rest) = do
+  writeSTArrayNat brStart (cast m.globalBr) m.codeStart
+  writeSTArrayNat brTrail (cast m.globalBr) m.trailStart
+  writeSTArrayNat ledLeft (cast m.globalBr) m.ledLeftSt
+  let cell : Nat = cast (m.stIdx * maxOrig + m.origBranch)
+  writeSTArrayNat admits cell 1
+  if m.trailStart >= 0
+    then writeSTArrayNat origTr cell m.trailStart
+    else pure ()
+  stFillBranchMetas brStart brTrail ledLeft admits origTr maxOrig rest
+
+stPushI32Array : STArray s n Int -> Int -> SnocList Bits8 -> ST s (SnocList Bits8)
+stPushI32Array arr len acc0 = do
+  r <- whileST 24 (the Int 0, acc0) $ \(i, acc) =>
+         if i >= len then pure (Left acc)
+         else do
+           mv <- readSTArrayNat arr (cast i)
+           pure (Right (i + 1, pushI32LE (fromMaybe 0 mv) acc))
+  pure (case r of Left out => out; Right (_, acc) => acc)
+
+stPushU8Array : STArray s n Bits8 -> Int -> SnocList Bits8 -> ST s (SnocList Bits8)
+stPushU8Array arr len acc0 = do
+  r <- whileST 24 (the Int 0, acc0) $ \(i, acc) =>
+         if i >= len then pure (Left acc)
+         else do
+           mv <- readSTArrayNat arr (cast i)
+           pure (Right (i + 1, acc :< fromMaybe 0 mv))
+  pure (case r of Left out => out; Right (_, acc) => acc)
+
+pushBoolBytes : List Bool -> SnocList Bits8 -> SnocList Bits8
+pushBoolBytes [] acc = acc
+pushBoolBytes (b :: bs) acc = pushBoolBytes bs (acc :< (if b then 1 else 0))
+
+pushU32List : List Bits32 -> SnocList Bits8 -> SnocList Bits8
+pushU32List [] acc = acc
+pushU32List (w :: ws) acc = pushU32List ws (pushU32LE w acc)
+
+pushWideMasks : {nTok : Nat} -> List (BitMask nTok) -> SnocList Bits8 -> SnocList Bits8
+pushWideMasks [] acc = acc
+pushWideMasks (m :: ms) acc =
+  let ws = toList (toWords {n = nTok} m)
+  in pushWideMasks ms (goWords ws acc)
+  where
+    goWords : List Bits64 -> SnocList Bits8 -> SnocList Bits8
+    goWords [] a = a
+    goWords (w :: rest) a = goWords rest (pushU64LE w a)
+
+encodeDetSection : {nTok : Nat} -> Int -> PureDetProgram nTok -> SnocList Bits8 -> SnocList Bits8
+encodeDetSection offSyntax prog acc0 =
+  runST $ \_ => do
+    let tableCells = prog.nStates * prog.stride
+    let admitsCells = prog.nStates * prog.maxOrigBranch
+    predArr   <- newSTArray (cast tableCells) (the Int (-1))
+    ledArr    <- newSTArray (cast tableCells) (the Int (-1))
+    stBaseArr <- newSTArray (cast prog.nStates) (the Int 0)
+    brStArr   <- newSTArray (cast prog.totalBranches) (the Int 0)
+    brTrArr   <- newSTArray (cast prog.totalBranches) (the Int (-1))
+    ledLArr   <- newSTArray (cast prog.totalBranches) (the Int (-1))
+    admitsArr <- newSTArray (cast admitsCells) (the Bits8 0)
+    origTrArr <- newSTArray (cast admitsCells) (the Int (-1))
+    stFillIntPairs predArr prog.predictEntries
+    stFillIntPairs ledArr prog.ledEntries
+    stFillIntPairs stBaseArr prog.stateBases
+    stFillBranchMetas brStArr brTrArr ledLArr admitsArr origTrArr prog.maxOrigBranch prog.branchMetas
+
+    let rhsCnt       : Int = cast (length prog.rhsWords)
+    let wideGuardCnt : Int = cast (length prog.wideMasks)
+    let offPredict   : Int = offSyntax + 56
+    let offLed       : Int = offPredict + tableCells * 4
+    let offIsPratt   : Int = offLed + tableCells * 4
+    let flagsRawLen  : Int = prog.nStates + prog.nTokInt
+    let offBrMeta    : Int = offIsPratt + align4 flagsRawLen
+    let admitsRawLen : Int = admitsCells
+    let offRhs       : Int = offBrMeta
+                           + prog.nStates * 4
+                           + prog.totalBranches * 12
+                           + align4 admitsRawLen
+                           + admitsCells * 4
+    let offWide      : Int = offRhs + rhsCnt * 4
+
+    let h0 = pushU32LE (cast prog.nStates) acc0
+    let h1 = pushU32LE (cast prog.stride) h0
+    let h2 = pushU32LE (cast prog.entryState) h1
+    let h3 = pushU32LE (cast prog.totalBranches) h2
+    let h4 = pushU32LE (cast prog.maxOrigBranch) h3
+    let h5 = pushU32LE (cast rhsCnt) h4
+    let h6 = pushU32LE (cast prog.wideMaskWords) h5
+    let h7 = pushU32LE (cast wideGuardCnt) h6
+    let h8 = pushU32LE (cast offPredict) h7
+    let h9 = pushU32LE (cast offLed) h8
+    let h10 = pushU32LE (cast offIsPratt) h9
+    let h11 = pushU32LE (cast offBrMeta) h10
+    let h12 = pushU32LE (cast offRhs) h11
+    let h13 = pushU32LE (cast offWide) h12
+
+    a1 <- stPushI32Array predArr tableCells h13
+    a2 <- stPushI32Array ledArr tableCells a1
+    let a3 = pushBoolBytes prog.isPrattStates a2
+    let a4 = pushBoolBytes prog.roleParseFlags a3
+    let (_, a5) = pad4Zeros flagsRawLen a4
+    a6 <- stPushI32Array stBaseArr prog.nStates a5
+    a7 <- stPushI32Array brStArr prog.totalBranches a6
+    a8 <- stPushI32Array brTrArr prog.totalBranches a7
+    a9 <- stPushI32Array ledLArr prog.totalBranches a8
+    a10 <- stPushU8Array admitsArr admitsCells a9
+    let (_, a11) = pad4Zeros admitsRawLen a10
+    a12 <- stPushI32Array origTrArr admitsCells a11
+    let a13 = pushU32List prog.rhsWords a12
+    pure (pushWideMasks prog.wideMasks a13)
+
+------------------------------------------------------------------------------
+-- Pure Batch GLL + Leo + 1-Token FIRST Lookahead (for Tier1_Gll Grammars)
+------------------------------------------------------------------------------
+
+data PSlotKind : Type where
+  PSlotEnd     : PSlotKind
+  PSlotTok     : (tokId : Int) -> PSlotKind
+  PSlotCall    : (targetState : Int) -> PSlotKind
+  PSlotGuard   : (positive : Bool) -> (words : List Bits64) -> PSlotKind
+  PSlotControl : (op : ControlOp) -> PSlotKind
+
+record PGllSlot where
+  constructor MkPGllSlot
+  slotId     : Int
+  stateId    : Int
+  branchIdx  : Int
+  origRule   : Int
+  origBranch : Int
+  dotPos     : Int
+  synBefore  : Int
+  isEnd      : Bool
+  kind       : PSlotKind
+
+dummyPSlot : PGllSlot
+dummyPSlot = MkPGllSlot 0 0 0 0 0 0 0 True PSlotEnd
+
+record PGllBranch where
+  constructor MkPGllBranch
+  firstSlot   : Int
+  branchIdx   : Int
+  origRule    : Int
+  origBranch  : Int
+  isNullable  : Bool
+  predictWords : List Bits64
+
+record PGllState where
+  constructor MkPGllState
+  stateId  : Int
+  origRule : Int
+  branches : List PGllBranch
+
+dummyPState : PGllState
+dummyPState = MkPGllState 0 0 []
+
+record PGllTable where
+  constructor MkPGllTable
+  nStates    : Int
+  nSlots     : Int
+  nTokInt    : Int
+  entryState : Int
+  usesLayout : Bool
+  slotsMap   : IntMap PGllSlot
+  statesMap  : IntMap PGllState
+
+pSlotAt : PGllTable -> Int -> PGllSlot
+pSlotAt tbl sid = fromMaybe dummyPSlot (imLookup sid tbl.slotsMap)
+
+pStateAt : PGllTable -> Int -> PGllState
+pStateAt tbl stId = fromMaybe dummyPState (imLookup stId tbl.statesMap)
+
+maskWordsList : {nTok : Nat} -> BitMask nTok -> List Bits64
+maskWordsList {nTok} m = toList (toWords {n = nTok} m)
+
+symToPSlotKind : {nTok : Nat} -> FlatSym nTok nSt -> (PSlotKind, Bool)
+symToPSlotKind (SymTok tok)     = (PSlotTok (intOf tok), True)
+symToPSlotKind (SymCall target) = (PSlotCall (intOf target), True)
+symToPSlotKind (SymGuard p m)   = (PSlotGuard p (maskWordsList m), False)
+symToPSlotKind (SymControl op)  = (PSlotControl op, False)
+
+compilePBranchSlots : {nTok : Nat} -> (stId, brIdx, origRule, origBranch, dotPos, synCnt, nextSlotId : Int) ->
+                      List (FlatSym nTok nSt) -> IntMap PGllSlot ->
+                      (Int, IntMap PGllSlot)
+compilePBranchSlots stId brIdx origRule origBranch dotPos synCnt sid [] smap =
+  let endSlot = MkPGllSlot sid stId brIdx origRule origBranch dotPos synCnt True PSlotEnd
+  in (sid + 1, imInsert sid endSlot smap)
+compilePBranchSlots stId brIdx origRule origBranch dotPos synCnt sid (sym :: rest) smap =
+  let (sk, isSyn) = symToPSlotKind sym
+      sl = MkPGllSlot sid stId brIdx origRule origBranch dotPos synCnt False sk
+      smap1 = imInsert sid sl smap
+      synNext = if isSyn then synCnt + 1 else synCnt
+  in compilePBranchSlots stId brIdx origRule origBranch (dotPos + 1) synNext (sid + 1) rest smap1
+
+compilePStateBranches : {nTok : Nat} -> (stId : Int) -> List (FlatBranch nTok nSt, BitMask nTok) ->
+                        Int -> IntMap PGllSlot -> SnocList PGllBranch ->
+                        (Int, IntMap PGllSlot, List PGllBranch)
+compilePStateBranches _ [] nextSid smap acc = (nextSid, smap, acc <>> [])
+compilePStateBranches stId ((br, pMask) :: rest) nextSid smap acc =
+  let firstSid = nextSid
+      (nextSid1, smap1) = compilePBranchSlots stId (cast br.branchIdx) (cast br.origRule)
+                                              (cast br.origBranch) 0 0 firstSid br.rhs smap
+      meta = MkPGllBranch firstSid (cast br.branchIdx) (cast br.origRule) (cast br.origBranch)
+                          br.isNullable (maskWordsList pMask)
+  in compilePStateBranches stId rest nextSid1 smap1 (acc :< meta)
+
+compileAllPStates : {nTok : Nat} -> (g : FlatGrammar nTok) -> AnalysisResult nTok g.nStates ->
+                    List (Fin g.nStates) -> Int ->
+                    IntMap PGllSlot -> IntMap PGllState ->
+                    (Int, IntMap PGllSlot, IntMap PGllState)
+compileAllPStates _ _ [] nextSid slotM stateM = (nextSid, slotM, stateM)
+compileAllPStates g an (stFin :: rest) nextSid slotM stateM =
+  let stRec = index stFin g.states
+      stId  = finToInt stFin
+      preds = index stFin an.branchPredict
+      (nextSid1, slotM1, brs) = compilePStateBranches stId (zip stRec.branches preds) nextSid slotM [<]
+      stMeta = MkPGllState stId (cast stRec.origRule) brs
+  in compileAllPStates g an rest nextSid1 slotM1 (imInsert stId stMeta stateM)
+
+buildPGllTable : {nTok : Nat} -> VerifiedGrammar nTok -> PGllTable
+buildPGllTable {nTok} vg =
+  withVerifiedGrammar vg $ \g, _, an, _ =>
+    let (nSlots, slotM, stateM) = compileAllPStates g an (allFinsList g.nStates) 0 IMEmpty IMEmpty
+    in MkPGllTable (cast g.nStates) nSlots (cast nTok) (intOf g.entryState) g.usesLayout slotM stateM
+
+pushWords64 : List Bits64 -> SnocList Bits8 -> SnocList Bits8
+pushWords64 [] acc = acc
+pushWords64 (w :: ws) acc = pushWords64 ws (pushU64LE w acc)
+
+encodeGllBranch : PGllBranch -> SnocList Bits8 -> SnocList Bits8
+encodeGllBranch br acc =
+  let a1 = pushU32LE (cast br.firstSlot) acc
+      a2 = pushU32LE (cast br.branchIdx) a1
+      a3 = pushU32LE (cast br.origRule) a2
+      a4 = pushU32LE (cast br.origBranch) a3
+      a5 = a4 :< (if br.isNullable then 1 else 0)
+  in pushWords64 br.predictWords a5
+
+encodeGllBranches : List PGllBranch -> SnocList Bits8 -> SnocList Bits8
+encodeGllBranches [] acc = acc
+encodeGllBranches (b :: bs) acc = encodeGllBranches bs (encodeGllBranch b acc)
+
+encodeGllSlot : PGllSlot -> SnocList Bits8 -> SnocList Bits8
+encodeGllSlot sl acc =
+  let a1 = pushU32LE (cast sl.stateId) acc
+      a2 = pushU32LE (cast sl.branchIdx) a1
+      a3 = pushU32LE (cast sl.origRule) a2
+      a4 = pushU32LE (cast sl.origBranch) a3
+      a5 = pushU32LE (cast sl.dotPos) a4
+      a6 = pushU32LE (cast sl.synBefore) a5
+      a7 = a6 :< (if sl.isEnd then 1 else 0)
+  in case sl.kind of
+       PSlotEnd => a7 :< 0
+       PSlotTok tid => pushU32LE (cast tid) (a7 :< 1)
+       PSlotCall tgt => pushU32LE (cast tgt) (a7 :< 2)
+       PSlotGuard pos ws => pushWords64 ws ((a7 :< 3) :< (if pos then 1 else 0))
+       PSlotControl op =>
+         let (ct, a0, fl) = encodeControlOp op
+         in (pushU32LE a0 ((a7 :< 4) :< ct)) :< fl
+
+encodeGllSection : Int -> PGllTable -> SnocList Bits8 -> SnocList Bits8
+encodeGllSection nMaskWords tbl acc0 =
+  let h0 = pushU32LE (cast tbl.nStates) acc0
+      h1 = pushU32LE (cast tbl.nSlots) h0
+      h2 = pushU32LE (cast tbl.entryState) h1
+      h3 = pushU32LE (cast nMaskWords) h2
+      s1 = goStates 0 h3
+  in goSlots 0 s1
+  where
+    goStates : Int -> SnocList Bits8 -> SnocList Bits8
+    goStates i acc =
+      case whilePure 20 (i, acc) (\(idx, a) =>
+        if idx >= tbl.nStates then Left a
+        else
+          let st = pStateAt tbl idx
+              a1 = pushU32LE (cast st.origRule) a
+              a2 = pushU32LE (cast (length st.branches)) a1
+          in Right (idx + 1, encodeGllBranches st.branches a2)) of
+        Left out     => out
+        Right (_, a) => a
+
+    goSlots : Int -> SnocList Bits8 -> SnocList Bits8
+    goSlots i acc =
+      case whilePure 22 (i, acc) (\(idx, a) =>
+        if idx >= tbl.nSlots then Left a
+        else Right (idx + 1, encodeGllSlot (pSlotAt tbl idx) a)) of
+        Left out     => out
+        Right (_, a) => a
+
+decodeGllSection : Int -> Bool -> Cursor -> Either KernelErr PGllTable
+decodeGllSection nTok usesLayout c0 = do
+  (nStU32, c1)    <- readU32 c0
+  (nSlU32, c2)    <- readU32 c1
+  (entryU32, c3)  <- readU32 c2
+  (nMaskU32, c4)  <- readU32 c3
+  let nSt : Int = cast nStU32
+  let nSl : Int = cast nSlU32
+  let nMW : Nat = cast nMaskU32
+  (stMap, c5) <- readStates 0 nSt nMW IMEmpty c4
+  (slMap, _)  <- readSlots 0 nSl nMW IMEmpty c5
+  Right (MkPGllTable nSt nSl nTok (cast entryU32) usesLayout slMap stMap)
+  where
+    readWords : Nat -> SnocList Bits64 -> Cursor -> Either KernelErr (List Bits64, Cursor)
+    readWords Z acc c = Right (acc <>> [], c)
+    readWords (S k) acc c = do
+      (w, c1) <- readU64 c
+      readWords k (acc :< w) c1
+
+    readBranch : Nat -> Cursor -> Either KernelErr (PGllBranch, Cursor)
+    readBranch nMW c = do
+      (fs, c1) <- readU32 c
+      (bi, c2) <- readU32 c1
+      (or_, c3) <- readU32 c2
+      (ob, c4) <- readU32 c3
+      (nb, c5) <- readU8 c4
+      (ws, c6) <- readWords nMW [<] c5
+      Right (MkPGllBranch (cast fs) (cast bi) (cast or_) (cast ob) (nb /= 0) ws, c6)
+
+    readStates : Int -> Int -> Nat -> IntMap PGllState -> Cursor ->
+                 Either KernelErr (IntMap PGllState, Cursor)
+    readStates idx tot nMW mp c =
+      case whilePure 20 (idx, mp, c) step of
+        Left res => res
+        Right (_, m, cur) => Right (m, cur)
+      where
+        step : (Int, IntMap PGllState, Cursor) ->
+               Either (Either KernelErr (IntMap PGllState, Cursor)) (Int, IntMap PGllState, Cursor)
+        step (i, m, cur) =
+          if i >= tot then Left (Right (m, cur))
+          else
+            let parsed : Either KernelErr (PGllState, Cursor) = do
+                  (origR, c1) <- readU32 cur
+                  (nB, c2)    <- readU32 c1
+                  (brs, c3)   <- readExactList (cast nB) (readBranch nMW) [<] c2
+                  Right (MkPGllState i (cast origR) brs, c3)
+            in case parsed of
+                 Left err      => Left (Left err)
+                 Right (s, cN) => Right (i + 1, imInsert i s m, cN)
+
+    readSlotKind : Nat -> Cursor -> Either KernelErr (PSlotKind, Cursor)
+    readSlotKind nMW c = do
+      (kt, c1) <- readU8 c
+      case kt of
+        0 => Right (PSlotEnd, c1)
+        1 => do (tid, c2) <- readU32 c1; Right (PSlotTok (cast tid), c2)
+        2 => do (tgt, c2) <- readU32 c1; Right (PSlotCall (cast tgt), c2)
+        3 => do
+          (posB, c2) <- readU8 c1
+          (ws, c3)   <- readWords nMW [<] c2
+          Right (PSlotGuard (posB /= 0) ws, c3)
+        4 => do
+          (ct, c2) <- readU8 c1
+          (a0, c3) <- readU32 c2
+          (fl, c4) <- readU8 c3
+          op <- decodeControlOp ct a0 fl
+          Right (PSlotControl op, c4)
+        _ => Left (ErrBadWire ("bad GLL slot kind " ++ show kt))
+
+    readSlots : Int -> Int -> Nat -> IntMap PGllSlot -> Cursor ->
+                Either KernelErr (IntMap PGllSlot, Cursor)
+    readSlots idx tot nMW mp c =
+      case whilePure 22 (idx, mp, c) step of
+        Left res => res
+        Right (_, m, cur) => Right (m, cur)
+      where
+        step : (Int, IntMap PGllSlot, Cursor) ->
+               Either (Either KernelErr (IntMap PGllSlot, Cursor)) (Int, IntMap PGllSlot, Cursor)
+        step (i, m, cur) =
+          if i >= tot then Left (Right (m, cur))
+          else
+            let parsed : Either KernelErr (PGllSlot, Cursor) = do
+                  (stId, c1) <- readU32 cur
+                  (bi, c2)   <- readU32 c1
+                  (or_, c3)  <- readU32 c2
+                  (ob, c4)   <- readU32 c3
+                  (dp, c5)   <- readU32 c4
+                  (sb, c6)   <- readU32 c5
+                  (ie, c7)   <- readU8 c6
+                  (sk, c8)   <- readSlotKind nMW c7
+                  Right (MkPGllSlot i (cast stId) (cast bi) (cast or_) (cast ob) (cast dp) (cast sb) (ie /= 0) sk, c8)
+            in case parsed of
+                 Left err      => Left (Left err)
+                 Right (s, cN) => Right (i + 1, imInsert i s m, cN)
+
+------------------------------------------------------------------------------
+-- `TGC1` Header View & Cold-Path Token Name Lookup
+------------------------------------------------------------------------------
+
+record TgcHeader where
+  constructor MkTgcHeader
+  isDeterministic : Bool
+  usesLayout      : Bool
+  hasNonAccCycle  : Bool
+  tier            : Bits8
+  nTok            : Int
+  dfaStates       : Int
+  dfaClasses      : Int
+  dfaStartState   : Int
+  offTrans        : Int
+  offTokNames     : Int
+  offSyntax       : Int
+
+readTgcHeader : Cursor -> Either KernelErr TgcHeader
+readTgcHeader c0 =
+  if remaining c0 < tgc1TransOff
+    then Left (ErrBadWire "truncated TGC1 header")
+    else
+      let magic = readU32At c0 0
+      in if magic /= tgc1Magic
+           then Left (ErrBadWire "bad TGC1 magic")
+           else
+             let flags   = readU32At c0 4
+                 tierB   : Bits8 = cast (readU32At c0 8 .&. 0xff)
+                 nTok    : Int = cast (readU32At c0 12)
+                 nSt     : Int = cast (readU32At c0 16)
+                 nCls    : Int = cast (readU32At c0 20)
+                 startSt : Int = readI32At c0 24
+                 offTr   : Int = cast (readU32At c0 28)
+                 offNm   : Int = cast (readU32At c0 32)
+                 offSyn  : Int = cast (readU32At c0 36)
+                 totLen  = remaining c0
+                 trBytes = nSt * nCls * 4
+             in if offTr < tgc1TransOff || offTr + trBytes > totLen || offNm > totLen || offSyn > totLen
+                  then Left (ErrBadWire "TGC1 section offset out of bounds")
+                  else Right (MkTgcHeader
+                    ((flags .&. 1) /= 0)
+                    ((flags .&. 2) /= 0)
+                    ((flags .&. 4) /= 0)
+                    tierB nTok nSt nCls startSt offTr offNm offSyn)
+
+readTgcTokName : Cursor -> TgcHeader -> Int -> String
+readTgcTokName tgcBase hdr targetIdx =
+  if targetIdx < 0 || targetIdx >= hdr.nTok
+    then "token#" ++ show targetIdx
+    else case seek hdr.offTokNames tgcBase of
+           Left _ => "token#" ++ show targetIdx
+           Right cStart =>
+             case whilePure 16 (the Int 0, cStart) step of
+               Left nm => nm
+               Right _ => "token#" ++ show targetIdx
+  where
+    step : (Int, Cursor) -> Either String (Int, Cursor)
+    step (i, c) =
+      case readU32 c of
+        Left _ => Left ("token#" ++ show targetIdx)
+        Right (lenU32, c1) =>
+          if i == targetIdx
+            then case utf8 lenU32 c1 of
+                   Left _        => Left ("token#" ++ show targetIdx)
+                   Right (nm, _) => Left nm
+            else case seek (position c1 + cast lenU32) tgcBase of
+                   Left _   => Left ("token#" ++ show targetIdx)
+                   Right c2 => Right (i + 1, c2)
+
+------------------------------------------------------------------------------
+-- Flat Zero-AVL `TGC1` Maximal-Munch + Lazy Reps Lexer
+------------------------------------------------------------------------------
 
 record PureTok where
   constructor MkPureTok
@@ -595,8 +1193,12 @@ record PureTok where
   endByte   : Int
   startCol  : Int
 
+dummyTok : PureTok
+dummyTok = MkPureTok (-1) 0 0 0
+
 record ScanInnerSt where
   constructor MkScanInnerSt
+  siCur      : Cursor
   siState    : Int
   siPos      : Int
   siLine     : Int
@@ -614,214 +1216,614 @@ record ScanOuterSt where
   soLine     : Int
   soCol      : Int
   soRepsFail : IntMap ()
-  soToks     : SnocList PureTok
 
 insertRepsPairs : Int -> List (Int, Int) -> IntMap () -> IntMap ()
 insertRepsPairs _ [] mp = mp
 insertRepsPairs stride ((s, p) :: rest) mp =
   insertRepsPairs stride rest (imInsert (s * stride + p) () mp)
 
-readByteAt : Cursor -> Int -> Maybe Bits8
-readByteAt base pos =
-  case seek pos base of
-    Left _ => Nothing
-    Right c => case byte c of
-      Left _ => Nothing
-      Right (b, _) => Just b
-
-lexPure : PureDfa -> Packed -> Either KernelErr (List PureTok)
-lexPure pdfa input =
-  let base = cursor input
-      totalLen = remaining base
-      stride = totalLen + 1
+lexTgcToSTVec : Cursor -> TgcHeader -> Cursor -> STVec s PureTok -> ST s (Either KernelErr Int)
+lexTgcToSTVec tgcBase hdr inBase tokVec =
+  let totalLen = remaining inBase
+      stride   = totalLen + 1
   in if totalLen <= 0
-       then Right []
-       else if pdfa.startState < 0
-         then let b0 = fromMaybe 0 (readByteAt base 0)
-              in Left (ErrLex 0 1 1 b0)
-         else
-           let initOuter = MkScanOuterSt 0 1 1 IMEmpty [<]
-           in case whilePure 28 initOuter (outerStep base totalLen stride) of
-                Left res => res
-                Right st => Right (st.soToks <>> [])
+       then pure (Right 0)
+       else if hdr.dfaStartState < 0
+         then pure (Left (ErrLex 0 1 1 (readU8At inBase 0)))
+         else do
+           r <- whileST 28 (MkScanOuterSt 0 1 1 IMEmpty) (outerStep totalLen stride)
+           case r of
+             Left err => pure err
+             Right _  => do
+               cnt <- lenSTVec tokVec
+               pure (Right (cast cnt))
   where
-    innerStep : Cursor -> Int -> Int -> IntMap () -> ScanInnerSt ->
-                Either ScanInnerSt ScanInnerSt
-    innerStep base totalLen stride repsFail si =
+    innerStep : Int -> Int -> IntMap () -> ScanInnerSt -> Either ScanInnerSt ScanInnerSt
+    innerStep totalLen stride repsFail si =
       if si.siPos >= totalLen
         then Left si
-        else case imLookup si.siState pdfa.states of
-               Nothing => Left si
-               Just stRec =>
-                 if pdfa.hasNonAccCycle && stRec.inCycle && isJust (imLookup (si.siState * stride + si.siPos) repsFail)
-                   then Left si
-                   else case readByteAt base si.siPos of
-                          Nothing => Left si
-                          Just b =>
-                            let cls : Int = cast (pdfa.byteClass b)
-                            in case imLookup cls stRec.trans of
-                                 Nothing => Left si
-                                 Just nxt =>
-                                   let nextPos  = si.siPos + 1
-                                       nextLine = if b == 10 then si.siLine + 1 else si.siLine
-                                       nextCol  = if b == 10 then 1 else si.siCol + 1
-                                   in case imLookup nxt pdfa.states of
-                                        Nothing => Left si
-                                        Just nxtRec =>
-                                          if nxtRec.accKind >= 0
-                                            then Right (MkScanInnerSt nxt nextPos nextLine nextCol
-                                                                      nxtRec.accKind nxtRec.isSkip
-                                                                      nextPos nextLine nextCol [])
-                                            else
-                                              let vis' = if pdfa.hasNonAccCycle && nxtRec.inCycle
-                                                           then (nxt, nextPos) :: si.siVisCycle
-                                                           else si.siVisCycle
-                                              in Right (MkScanInnerSt nxt nextPos nextLine nextCol
-                                                                      si.siAccKind si.siAccSkip
-                                                                      si.siAccEnd si.siAccLine si.siAccCol vis')
+        else case byte si.siCur of
+               Left _ => Left si
+               Right (b, nextCur) =>
+                 let cls : Int = cast (readU8At tgcBase (tgc1ClassLutOff + cast b))
+                     pack = readU32At tgcBase (hdr.offTrans + (si.siState * hdr.dfaClasses + cls) * 4)
+                 in if pack == tgc1DeadTrans
+                      then Left si
+                      else
+                        let nxt   : Int  = cast (pack .&. 0x7fff)
+                            inCyc : Bool = (pack .&. 0x8000) /= 0
+                            isAcc : Bool = (pack .&. 0x10000) /= 0
+                            isSkp : Bool = (pack .&. 0x20000) /= 0
+                            nextPos  = si.siPos + 1
+                            nextLine = if b == 10 then si.siLine + 1 else si.siLine
+                            nextCol  = if b == 10 then 1 else si.siCol + 1
+                        in if hdr.hasNonAccCycle && inCyc && isJust (imLookup (nxt * stride + nextPos) repsFail)
+                             then Left si
+                             else if isAcc
+                               then
+                                 let accK : Int = cast (prim__shr_Bits32 pack 18)
+                                 in Right (MkScanInnerSt nextCur nxt nextPos nextLine nextCol
+                                                         accK isSkp nextPos nextLine nextCol [])
+                               else
+                                 let vis' = if hdr.hasNonAccCycle && inCyc
+                                              then (nxt, nextPos) :: si.siVisCycle
+                                              else si.siVisCycle
+                                 in Right (MkScanInnerSt nextCur nxt nextPos nextLine nextCol
+                                                         si.siAccKind si.siAccSkip
+                                                         si.siAccEnd si.siAccLine si.siAccCol vis')
 
-    outerStep : Cursor -> Int -> Int -> ScanOuterSt ->
-                Either (Either KernelErr (List PureTok)) ScanOuterSt
-    outerStep base totalLen stride so =
+    outerStep : Int -> Int -> ScanOuterSt -> ST s (Either (Either KernelErr Int) ScanOuterSt)
+    outerStep totalLen stride so =
       if so.soPos >= totalLen
-        then Left (Right (so.soToks <>> []))
+        then do
+          cnt <- lenSTVec tokVec
+          pure (Left (Right (cast cnt)))
         else
-          let initIn = MkScanInnerSt pdfa.startState so.soPos so.soLine so.soCol
+          let cur0   = case seek so.soPos inBase of Right c => c; Left _ => inBase
+              initIn = MkScanInnerSt cur0 hdr.dfaStartState so.soPos so.soLine so.soCol
                                      (-1) False (-1) so.soLine so.soCol []
-              doneIn = case whilePure 28 initIn (innerStep base totalLen stride so.soRepsFail) of
+              doneIn = case whilePure 28 initIn (innerStep totalLen stride so.soRepsFail) of
                          Left r  => r
                          Right r => r
-              reps1 = if pdfa.hasNonAccCycle && not (isNil doneIn.siVisCycle)
+              reps1 = if hdr.hasNonAccCycle && not (isNil doneIn.siVisCycle)
                         then insertRepsPairs stride doneIn.siVisCycle so.soRepsFail
                         else so.soRepsFail
           in if doneIn.siAccKind < 0 || doneIn.siAccEnd <= so.soPos
-               then
-                 let badB = fromMaybe 0 (readByteAt base so.soPos)
-                 in Left (Left (ErrLex (cast so.soPos) (cast so.soLine) (cast so.soCol) badB))
-               else
-                 let toks1 = if doneIn.siAccSkip
-                               then so.soToks
-                               else so.soToks :< MkPureTok doneIn.siAccKind so.soPos doneIn.siAccEnd so.soCol
-                 in Right (MkScanOuterSt doneIn.siAccEnd doneIn.siAccLine doneIn.siAccCol reps1 toks1)
+               then pure (Left (Left (ErrLex (cast so.soPos) (cast so.soLine) (cast so.soCol) (readU8At inBase so.soPos))))
+               else do
+                 if doneIn.siAccSkip
+                   then pure ()
+                   else do
+                     _ <- pushSTVec tokVec (MkPureTok doneIn.siAccKind so.soPos doneIn.siAccEnd so.soCol)
+                     pure ()
+                 pure (Right (MkScanOuterSt doneIn.siAccEnd doneIn.siAccLine doneIn.siAccCol reps1))
 
 ------------------------------------------------------------------------------
--- Pure Batch GLL + Leo + 1-Token FIRST Lookahead + Pure SPPF Walker
+-- Flat Tier 0 LL(1) + Pratt Deterministic Stack VM over `TGC1` + `Linear.ST`
 ------------------------------------------------------------------------------
 
-data PSlotKind : (nTok : Nat) -> Type where
-  PSlotEnd     : PSlotKind nTok
-  PSlotTok     : (tokId : Int) -> PSlotKind nTok
-  PSlotCall    : (targetState : Int) -> PSlotKind nTok
-  PSlotGuard   : (positive : Bool) -> (mask : BitMask nTok) -> PSlotKind nTok
-  PSlotControl : (op : ControlOp) -> PSlotKind nTok
+record TgcDetHdr where
+  constructor MkTgcDetHdr
+  nStates       : Int
+  nTok          : Int
+  stride        : Int
+  entryState    : Int
+  totalBranches : Int
+  maxOrigBranch : Int
+  rhsWordCount  : Int
+  wideMaskWords : Int
+  wideGuardCnt  : Int
+  offPredict    : Int
+  offLed        : Int
+  offIsPratt    : Int
+  offRoleParse  : Int
+  offStateBase  : Int
+  offBrStart    : Int
+  offBrTrail    : Int
+  offLedLeft    : Int
+  offAdmits     : Int
+  offOrigTrail  : Int
+  offRhs        : Int
+  offWideGuards : Int
 
-record PGllSlot (nTok : Nat) where
-  constructor MkPGllSlot
-  slotId     : Int
-  stateId    : Int
-  branchIdx  : Int
-  origRule   : Int
-  origBranch : Int
-  dotPos     : Int
-  synBefore  : Int
-  isEnd      : Bool
-  kind       : PSlotKind nTok
+readTgcDetHdr : Cursor -> TgcHeader -> Either KernelErr TgcDetHdr
+readTgcDetHdr base hdr =
+  let o = hdr.offSyntax
+  in if o + 56 > remaining base
+       then Left (ErrBadWire "truncated TGC1 Det header")
+       else
+         let nSt   : Int = cast (readU32At base o)
+             strd  : Int = cast (readU32At base (o + 4))
+             ent   : Int = cast (readU32At base (o + 8))
+             totBr : Int = cast (readU32At base (o + 12))
+             maxOb : Int = cast (readU32At base (o + 16))
+             rhsW  : Int = cast (readU32At base (o + 20))
+             wMW   : Int = cast (readU32At base (o + 24))
+             wGC   : Int = cast (readU32At base (o + 28))
+             oPred : Int = cast (readU32At base (o + 32))
+             oLed  : Int = cast (readU32At base (o + 36))
+             oPrt  : Int = cast (readU32At base (o + 40))
+             oMeta : Int = cast (readU32At base (o + 44))
+             oRhs  : Int = cast (readU32At base (o + 48))
+             oWide : Int = cast (readU32At base (o + 52))
+             oRole = oPrt + nSt
+             oStB  = oMeta
+             oBrS  = oStB + nSt * 4
+             oBrT  = oBrS + totBr * 4
+             oLedL = oBrT + totBr * 4
+             oAdm  = oLedL + totBr * 4
+             oOrT  = oAdm + align4 (nSt * maxOb)
+         in Right (MkTgcDetHdr nSt hdr.nTok strd ent totBr maxOb rhsW wMW wGC
+                               oPred oLed oPrt oRole oStB oBrS oBrT oLedL oAdm oOrT oRhs oWide)
 
-dummyPSlot : PGllSlot nTok
-dummyPSlot = MkPGllSlot 0 0 0 0 0 0 0 True PSlotEnd
+record DetFrame where
+  constructor MkDetFrame
+  fKind     : Int32
+  fPc       : Int
+  fState    : Int
+  fStartPos : Int
+  fGlobalBr : Int
+  fSavedL   : Int
 
-record PGllBranch (nTok : Nat) where
-  constructor MkPGllBranch
-  firstSlot   : Int
-  branchIdx   : Int
-  origRule    : Int
-  origBranch  : Int
-  isNullable  : Bool
-  predictMask : BitMask nTok
+record DetVmSt where
+  constructor MkDetVmSt
+  vmSp          : Int
+  vmPos         : Int
+  vmLayoutCol   : Int
+  vmLastPrattP  : Int
+  vmLastPrattSt : Int
+  vmLastPrattBr : Int
+  vmEvs         : SnocList Bits32
 
-record PGllState (nTok : Nat) where
-  constructor MkPGllState
-  stateId  : Int
-  origRule : Int
-  branches : List (PGllBranch nTok)
+clampByte : Int -> Int -> Int -> Int
+clampByte lo hi x = if x < lo then lo else if x > hi then hi else x
 
-dummyPState : PGllState nTok
-dummyPState = MkPGllState 0 0 []
+stTokAt : STVec s PureTok -> Int -> ST s PureTok
+stTokAt toks pos = do
+  mt <- readSTVec toks (cast pos)
+  pure (fromMaybe dummyTok mt)
 
-record PGllTable (nTok : Nat) where
-  constructor MkPGllTable
-  nStates    : Int
-  nSlots     : Int
-  nTokInt    : Int
-  entryState : Int
-  usesLayout : Bool
-  slotsMap   : IntMap (PGllSlot nTok)
-  statesMap  : IntMap (PGllState nTok)
+stPeekLa : TgcDetHdr -> STVec s PureTok -> Int -> Int -> ST s Int
+stPeekLa dh toks tokCount pos =
+  if pos < tokCount
+    then do
+      tk <- stTokAt toks pos
+      pure (if tk.tokId >= 0 && tk.tokId < dh.nTok then tk.tokId else dh.nTok)
+    else pure dh.nTok
 
-pSlotAt : PGllTable nTok -> Int -> PGllSlot nTok
-pSlotAt tbl sid = fromMaybe dummyPSlot (imLookup sid tbl.slotsMap)
+stSpanBytes : STVec s PureTok -> Int -> Int -> Int -> Int -> ST s (Bits32, Bits32)
+stSpanBytes toks tokCount textLen startPos endPos =
+  if startPos < endPos && startPos >= 0 && endPos <= tokCount
+    then do
+      t0 <- stTokAt toks startPos
+      t1 <- stTokAt toks (endPos - 1)
+      let s1 = clampByte 0 textLen t0.startByte
+      let e1 = clampByte s1 textLen t1.endByte
+      pure (cast s1, cast e1)
+    else if startPos < tokCount && startPos >= 0
+      then do
+        t0 <- stTokAt toks startPos
+        let o1 = clampByte 0 textLen t0.startByte
+        pure (cast o1, cast o1)
+      else do
+        let o1 = clampByte 0 textLen textLen
+        pure (cast o1, cast o1)
 
-pStateAt : PGllTable nTok -> Int -> PGllState nTok
-pStateAt tbl stId = fromMaybe dummyPState (imLookup stId tbl.statesMap)
+detSyntaxErr : Cursor -> TgcHeader -> STVec s PureTok -> Int -> Int -> Int -> List Bits32 -> ST s KernelErr
+detSyntaxErr tgcBase hdr toks tokCount textLen pos expected =
+  if pos < tokCount && pos >= 0
+    then do
+      tk <- stTokAt toks pos
+      let nm = readTgcTokName tgcBase hdr tk.tokId
+      pure (ErrParse (cast tk.startByte) (cast tk.endByte) ("unexpected " ++ nm) expected)
+    else pure (ErrParse (cast textLen) (cast textLen) "unexpected end of input" expected)
 
-symToPSlotKind : FlatSym nTok nSt -> (PSlotKind nTok, Bool)
-symToPSlotKind (SymTok tok)     = (PSlotTok (intOf tok), True)
-symToPSlotKind (SymCall target) = (PSlotCall (intOf target), True)
-symToPSlotKind (SymGuard p m)   = (PSlotGuard p m, False)
-symToPSlotKind (SymControl op)  = (PSlotControl op, False)
+detExpectedFromPredict : Cursor -> TgcDetHdr -> Int -> List Bits32
+detExpectedFromPredict tgcBase dh stId =
+  case whilePure 16 (the Int 0, the (SnocList Bits32) [<]) (step (stId * dh.stride)) of
+    Left out      => out
+    Right (_, sn) => sn <>> []
+  where
+    step : Int -> (Int, SnocList Bits32) -> Either (List Bits32) (Int, SnocList Bits32)
+    step rowOff (t, sn) =
+      if t >= dh.nTok then Left (sn <>> [])
+      else
+        let cell = readI32At tgcBase (dh.offPredict + (rowOff + t) * 4)
+        in Right (t + 1, if cell >= 0 then sn :< cast t else sn)
 
-compilePBranchSlots : (stId, brIdx, origRule, origBranch, dotPos, synCnt, nextSlotId : Int) ->
-                      List (FlatSym nTok nSt) -> IntMap (PGllSlot nTok) ->
-                      (Int, IntMap (PGllSlot nTok))
-compilePBranchSlots stId brIdx origRule origBranch dotPos synCnt sid [] smap =
-  let endSlot = MkPGllSlot sid stId brIdx origRule origBranch dotPos synCnt True PSlotEnd
-  in (sid + 1, imInsert sid endSlot smap)
-compilePBranchSlots stId brIdx origRule origBranch dotPos synCnt sid (sym :: rest) smap =
-  let (sk, isSyn) = symToPSlotKind sym
-      sl = MkPGllSlot sid stId brIdx origRule origBranch dotPos synCnt False sk
-      smap1 = imInsert sid sl smap
-      synNext = if isSyn then synCnt + 1 else synCnt
-  in compilePBranchSlots stId brIdx origRule origBranch (dotPos + 1) synNext (sid + 1) rest smap1
+detCheckAdmits : Cursor -> TgcDetHdr -> Int -> Int -> Bool
+detCheckAdmits tgcBase dh stId origBr =
+  if stId >= 0 && origBr >= 0 && origBr < dh.maxOrigBranch
+    then readU8At tgcBase (dh.offAdmits + stId * dh.maxOrigBranch + origBr) /= 0
+    else False
 
-compilePStateBranches : (stId : Int) -> List (FlatBranch nTok nSt, BitMask nTok) ->
-                        Int -> IntMap (PGllSlot nTok) -> SnocList (PGllBranch nTok) ->
-                        (Int, IntMap (PGllSlot nTok), List (PGllBranch nTok))
-compilePStateBranches _ [] nextSid smap acc = (nextSid, smap, acc <>> [])
-compilePStateBranches stId ((br, pMask) :: rest) nextSid smap acc =
-  let firstSid = nextSid
-      (nextSid1, smap1) = compilePBranchSlots stId (cast br.branchIdx) (cast br.origRule)
-                                              (cast br.origBranch) 0 0 firstSid br.rhs smap
-      meta = MkPGllBranch firstSid (cast br.branchIdx) (cast br.origRule) (cast br.origBranch)
-                          br.isNullable pMask
-  in compilePStateBranches stId rest nextSid1 smap1 (acc :< meta)
+detExpectedFromPrattLed : Cursor -> TgcDetHdr -> Int -> Int -> List Bits32
+detExpectedFromPrattLed tgcBase dh stId lastOrigBr =
+  let rowOff = stId * dh.stride
+      base   = readI32At tgcBase (dh.offStateBase + stId * 4)
+  in case whilePure 16 (the Int 0, the (SnocList Bits32) [<]) (step rowOff base) of
+       Left out      => out
+       Right (_, sn) => sn <>> []
+  where
+    step : Int -> Int -> (Int, SnocList Bits32) -> Either (List Bits32) (Int, SnocList Bits32)
+    step rowOff base (t, sn) =
+      if t >= dh.nTok then Left (sn <>> [])
+      else
+        let ledLoc = readI32At tgcBase (dh.offLed + (rowOff + t) * 4)
+        in if ledLoc >= 0
+             then
+               let gBr    = base + ledLoc
+                   leftSt = readI32At tgcBase (dh.offLedLeft + gBr * 4)
+               in Right (t + 1, if detCheckAdmits tgcBase dh leftSt lastOrigBr then sn :< cast t else sn)
+             else Right (t + 1, sn)
 
-compileAllPStates : {nTok : Nat} -> (g : FlatGrammar nTok) -> AnalysisResult nTok g.nStates ->
-                    List (Fin g.nStates) -> Int ->
-                    IntMap (PGllSlot nTok) -> IntMap (PGllState nTok) ->
-                    (Int, IntMap (PGllSlot nTok), IntMap (PGllState nTok))
-compileAllPStates _ _ [] nextSid slotM stateM = (nextSid, slotM, stateM)
-compileAllPStates g an (stFin :: rest) nextSid slotM stateM =
-  let stRec = index stFin g.states
-      stId  = finToInt stFin
-      preds = index stFin an.branchPredict
-      (nextSid1, slotM1, brs) = compilePStateBranches stId (zip stRec.branches preds) nextSid slotM [<]
-      stMeta = MkPGllState stId (cast stRec.origRule) brs
-  in compileAllPStates g an rest nextSid1 slotM1 (imInsert stId stMeta stateM)
+detTestWideBit : Cursor -> TgcDetHdr -> Int -> Int -> Bool
+detTestWideBit tgcBase dh gIdx tok =
+  if tok < 0 || tok >= dh.nTok then False
+  else
+    let wi = prim__shr_Int tok 6
+        bi : Bits64 = cast (prim__and_Int tok 63)
+        w  = readU64At tgcBase (dh.offWideGuards + (gIdx * dh.wideMaskWords + wi) * 8)
+    in (w .&. prim__shl_Bits64 1 bi) /= 0
 
-buildPGllTable : {nTok : Nat} -> VerifiedGrammar nTok -> PGllTable nTok
-buildPGllTable {nTok} vg =
-  withVerifiedGrammar vg $ \g, _, an, _ =>
-    let (nSlots, slotM, stateM) = compileAllPStates g an (allFinsList g.nStates) 0 IMEmpty IMEmpty
-    in MkPGllTable (cast g.nStates) nSlots (cast nTok) (intOf g.entryState) g.usesLayout slotM stateM
+detExpectedFromSmallMask : Cursor -> TgcDetHdr -> Bits32 -> Bits32 -> Bool -> List Bits32
+detExpectedFromSmallMask tgcBase dh lo hi isPos =
+  case whilePure 16 (the Int 0, the (SnocList Bits32) [<]) step of
+    Left out      => out
+    Right (_, sn) => sn <>> []
+  where
+    step : (Int, SnocList Bits32) -> Either (List Bits32) (Int, SnocList Bits32)
+    step (t, sn) =
+      if t >= dh.nTok then Left (sn <>> [])
+      else if readU8At tgcBase (dh.offRoleParse + t) == 0
+        then Right (t + 1, sn)
+        else
+          let inM = if t < 32 then (lo .&. prim__shl_Bits32 1 (cast t)) /= 0
+                    else if t < 64 then (hi .&. prim__shl_Bits32 1 (cast (t - 32))) /= 0
+                    else False
+              ok  = if isPos then inM else not inM
+          in Right (t + 1, if ok then sn :< cast t else sn)
 
-memberIntMask : {nTok : Nat} -> Int -> BitMask nTok -> Bool
-memberIntMask {nTok} i m =
+detExpectedFromWideMask : Cursor -> TgcDetHdr -> Int -> Bool -> List Bits32
+detExpectedFromWideMask tgcBase dh gIdx isPos =
+  case whilePure 16 (the Int 0, the (SnocList Bits32) [<]) step of
+    Left out      => out
+    Right (_, sn) => sn <>> []
+  where
+    step : (Int, SnocList Bits32) -> Either (List Bits32) (Int, SnocList Bits32)
+    step (t, sn) =
+      if t >= dh.nTok then Left (sn <>> [])
+      else if readU8At tgcBase (dh.offRoleParse + t) == 0
+        then Right (t + 1, sn)
+        else
+          let inM = detTestWideBit tgcBase dh gIdx t
+              ok  = if isPos then inM else not inM
+          in Right (t + 1, if ok then sn :< cast t else sn)
+
+evalDetLayout : STVec s PureTok -> Int -> Int -> Int -> LayoutOp -> ST s (Either (Int, Int) Int)
+evalDetLayout toks tokCount pos activeCol op = do
+  let atEof = pos >= tokCount
+  curCol <- if atEof then pure 0 else do tk <- stTokAt toks pos; pure tk.startCol
+  pure $ case op of
+    Block =>
+      if atEof || activeCol < 0 || curCol >= activeCol then Right curCol else Left (activeCol, curCol)
+    BlockAfter =>
+      if atEof || activeCol < 0 || curCol > activeCol then Right curCol else Left (activeCol + 1, curCol)
+    NonEmptyBlock =>
+      if not atEof && (activeCol < 0 || curCol >= activeCol) then Right curCol
+      else Left (if activeCol < 0 then 0 else activeCol, curCol)
+    NonEmptyBlockAfter =>
+      if not atEof && (activeCol < 0 || curCol > activeCol) then Right curCol
+      else Left (if activeCol < 0 then 1 else activeCol + 1, curCol)
+    CheckAtEnd =>
+      if atEof || activeCol < 0 || curCol < activeCol then Right activeCol else Left (activeCol, curCol)
+    CheckContinue =>
+      if not atEof && (activeCol < 0 || curCol == activeCol) then Right activeCol else Left (activeCol, curCol)
+    MustContinue =>
+      if not atEof && (activeCol < 0 || curCol > activeCol) then Right activeCol else Left (activeCol + 1, curCol)
+
+detLayoutErr : STVec s PureTok -> Int -> Int -> Int -> Int -> Int -> ST s KernelErr
+detLayoutErr toks tokCount textLen pos expC actC =
+  if pos < tokCount && pos >= 0
+    then do
+      tk <- stTokAt toks pos
+      pure (ErrParse (cast tk.startByte) (cast tk.endByte)
+                     ("invalid indentation: expected col " ++ show expC ++ ", got " ++ show actC) [])
+    else pure (ErrParse (cast textLen) (cast textLen)
+                        ("invalid indentation: expected col " ++ show expC ++ ", got " ++ show actC) [])
+
+detRunTrailingGuards : Cursor -> TgcHeader -> TgcDetHdr -> STVec s PureTok ->
+                       Int -> Int -> Int -> Int -> Int -> Int ->
+                       ST s (Either KernelErr Int)
+detRunTrailingGuards tgcBase hdr dh toks tokCount textLen pos la initLayout startPc =
+  if startPc < 0
+    then pure (Right initLayout)
+    else do
+      r <- whileST 16 (startPc, initLayout) $ \(pc, lCol) =>
+        let op : Int32 = cast (readU32At tgcBase (dh.offRhs + pc * 4))
+        in if op == OP_END
+             then pure (Left (Right lCol))
+             else if op == OP_COMMIT
+               then pure (Right (pc + 1, lCol))
+               else if op == OP_FORBID_NEXT
+                 then
+                   let lo  = readU32At tgcBase (dh.offRhs + (pc + 1) * 4)
+                       hi  = readU32At tgcBase (dh.offRhs + (pc + 2) * 4)
+                       hit = if la >= dh.nTok then False
+                             else if la < 32 then (lo .&. prim__shl_Bits32 1 (cast la)) /= 0
+                             else if la < 64 then (hi .&. prim__shl_Bits32 1 (cast (la - 32))) /= 0
+                             else False
+                   in if hit
+                        then do
+                          err <- detSyntaxErr tgcBase hdr toks tokCount textLen pos
+                                              (detExpectedFromSmallMask tgcBase dh lo hi False)
+                          pure (Left (Left err))
+                        else pure (Right (pc + 3, lCol))
+                 else if op == OP_REQUIRE_NEXT
+                   then
+                     let lo  = readU32At tgcBase (dh.offRhs + (pc + 1) * 4)
+                         hi  = readU32At tgcBase (dh.offRhs + (pc + 2) * 4)
+                         hit = if la >= dh.nTok then False
+                               else if la < 32 then (lo .&. prim__shl_Bits32 1 (cast la)) /= 0
+                               else if la < 64 then (hi .&. prim__shl_Bits32 1 (cast (la - 32))) /= 0
+                               else False
+                     in if hit
+                          then pure (Right (pc + 3, lCol))
+                          else do
+                            err <- detSyntaxErr tgcBase hdr toks tokCount textLen pos
+                                                (detExpectedFromSmallMask tgcBase dh lo hi True)
+                            pure (Left (Left err))
+                   else if op == OP_FORBID_NEXT_WIDE
+                     then
+                       let gIdx = readI32At tgcBase (dh.offRhs + (pc + 1) * 4)
+                           hit  = if la >= dh.nTok then False else detTestWideBit tgcBase dh gIdx la
+                       in if hit
+                            then do
+                              err <- detSyntaxErr tgcBase hdr toks tokCount textLen pos
+                                                  (detExpectedFromWideMask tgcBase dh gIdx False)
+                              pure (Left (Left err))
+                            else pure (Right (pc + 2, lCol))
+                     else if op == OP_REQUIRE_NEXT_WIDE
+                       then
+                         let gIdx = readI32At tgcBase (dh.offRhs + (pc + 1) * 4)
+                             hit  = if la >= dh.nTok then False else detTestWideBit tgcBase dh gIdx la
+                         in if hit
+                              then pure (Right (pc + 2, lCol))
+                              else do
+                                err <- detSyntaxErr tgcBase hdr toks tokCount textLen pos
+                                                    (detExpectedFromWideMask tgcBase dh gIdx True)
+                                pure (Left (Left err))
+                       else if op == OP_LAYOUT_CHECK
+                         then do
+                           let lCode : Int32 = cast (readU32At tgcBase (dh.offRhs + (pc + 1) * 4))
+                           lr <- evalDetLayout toks tokCount pos lCol (int32ToLayoutOp lCode)
+                           case lr of
+                             Right lCol1       => pure (Right (pc + 2, lCol1))
+                             Left (expC, actC) => do
+                               err <- detLayoutErr toks tokCount textLen pos expC actC
+                               pure (Left (Left err))
+                         else pure (Left (Right lCol))
+      pure (case r of Left out => out; Right (_, col) => Right col)
+
+detPushCall : Cursor -> TgcHeader -> TgcDetHdr -> STVec s PureTok -> STVec s DetFrame ->
+              Int -> Int -> Int -> Int -> Int -> Int ->
+              ST s (Either KernelErr Int)
+detPushCall tgcBase hdr dh toks stack tokCount textLen targetSt pos la layoutCol =
+  let brLoc = readI32At tgcBase (dh.offPredict + (targetSt * dh.stride + la) * 4)
+  in if brLoc < 0
+       then do
+         err <- detSyntaxErr tgcBase hdr toks tokCount textLen pos (detExpectedFromPredict tgcBase dh targetSt)
+         pure (Left err)
+       else do
+         let base  = readI32At tgcBase (dh.offStateBase + targetSt * 4)
+         let gBr   = base + brLoc
+         let pc0   = readI32At tgcBase (dh.offBrStart + gBr * 4)
+         let isP   = readU8At tgcBase (dh.offIsPratt + targetSt) /= 0
+         let fKind = if isP then FRAME_PRATT_NUD else FRAME_LL1
+         spIdx <- pushSTVec stack (MkDetFrame fKind pc0 targetSt pos gBr layoutCol)
+         pure (Right (cast spIdx))
+
+runDetTgcST : Cursor -> TgcHeader -> TgcDetHdr -> STVec s PureTok -> Int -> Int ->
+              ST s (Either KernelErr ParsedEvents)
+runDetTgcST tgcBase hdr dh toks tokCount textLen = do
+  stack <- newSTVec 64
+  la0   <- stPeekLa dh toks tokCount 0
+  r0    <- detPushCall tgcBase hdr dh toks stack tokCount textLen dh.entryState 0 la0 (-1)
+  case r0 of
+    Left err => pure (Left err)
+    Right sp0 => do
+      res <- whileST 29 (MkDetVmSt sp0 0 (-1) (-1) (-1) (-1) [<]) (vmStep stack)
+      pure $ case res of
+        Left done => done
+        Right _   => Left (ErrParse (cast textLen) (cast textLen) "deterministic VM step limit exceeded" [])
+  where
+    vmStep : STVec s DetFrame -> DetVmSt -> ST s (Either (Either KernelErr ParsedEvents) DetVmSt)
+    vmStep stack st =
+      if st.vmSp < 0
+        then
+          if st.vmPos >= tokCount
+            then pure (Left (Right (MkParsedEvents hdt1FlagUnambiguous (st.vmEvs <>> []))))
+            else do
+              let ex = if st.vmLastPrattP == st.vmPos && st.vmLastPrattSt >= 0
+                         then detExpectedFromPrattLed tgcBase dh st.vmLastPrattSt st.vmLastPrattBr
+                         else []
+              err <- detSyntaxErr tgcBase hdr toks tokCount textLen st.vmPos ex
+              pure (Left (Left err))
+        else do
+          mFr <- readSTVec stack (cast st.vmSp)
+          case mFr of
+            Nothing => do
+              err <- detSyntaxErr tgcBase hdr toks tokCount textLen st.vmPos []
+              pure (Left (Left err))
+            Just fr =>
+              let pc = fr.fPc
+                  op : Int32 = cast (readU32At tgcBase (dh.offRhs + pc * 4))
+              in if op == OP_TOK
+                   then do
+                     let wantTok = readI32At tgcBase (dh.offRhs + (pc + 1) * 4)
+                     la <- stPeekLa dh toks tokCount st.vmPos
+                     if la == wantTok && st.vmPos < tokCount
+                       then do
+                         _ <- replaceSTVec stack (cast st.vmSp) ({ fPc := pc + 2 } fr)
+                         tk <- stTokAt toks st.vmPos
+                         let s1 : Bits32 = cast (clampByte 0 textLen tk.startByte)
+                         let e1 : Bits32 = cast (clampByte (cast s1) textLen tk.endByte)
+                         let evs1 = st.vmEvs :< (cast wantTok .&. hdt1IdMask) :< 0 :< s1 :< e1
+                         pure (Right ({ vmPos := st.vmPos + 1, vmEvs := evs1 } st))
+                       else do
+                         err <- detSyntaxErr tgcBase hdr toks tokCount textLen st.vmPos [cast wantTok]
+                         pure (Left (Left err))
+                   else if op == OP_CALL
+                     then do
+                       let targetSt = readI32At tgcBase (dh.offRhs + (pc + 1) * 4)
+                       _ <- replaceSTVec stack (cast st.vmSp) ({ fPc := pc + 2 } fr)
+                       la <- stPeekLa dh toks tokCount st.vmPos
+                       rc <- detPushCall tgcBase hdr dh toks stack tokCount textLen targetSt st.vmPos la st.vmLayoutCol
+                       case rc of
+                         Left err  => pure (Left (Left err))
+                         Right sp1 => pure (Right ({ vmSp := sp1 } st))
+                     else if op == OP_REDUCE
+                       then do
+                         let origRule : Bits32 = readU32At tgcBase (dh.offRhs + (pc + 1) * 4)
+                         let origBr   : Bits32 = readU32At tgcBase (dh.offRhs + (pc + 2) * 4)
+                         let origBrInt : Int   = cast origBr
+                         (sb, eb) <- stSpanBytes toks tokCount textLen fr.fStartPos st.vmPos
+                         let evs1 = st.vmEvs :< (hdt1TagMask .|. (origRule .&. hdt1IdMask)) :< origBr :< sb :< eb
+                         if fr.fKind == FRAME_LL1
+                           then do
+                             _ <- popSTVec stack
+                             pure (Right ({ vmSp := st.vmSp - 1, vmLayoutCol := fr.fSavedL, vmEvs := evs1 } st))
+                           else do
+                             la <- stPeekLa dh toks tokCount st.vmPos
+                             let ledLoc = readI32At tgcBase (dh.offLed + (fr.fState * dh.stride + la) * 4)
+                             let mCont : Maybe (Int, Int) =
+                                   if ledLoc < 0 then Nothing
+                                   else
+                                     let base   = readI32At tgcBase (dh.offStateBase + fr.fState * 4)
+                                         ledGBr = base + ledLoc
+                                         leftSt = readI32At tgcBase (dh.offLedLeft + ledGBr * 4)
+                                     in if detCheckAdmits tgcBase dh leftSt origBrInt
+                                          then Just (ledGBr, leftSt)
+                                          else Nothing
+                             case mCont of
+                               Just (ledGBr, leftSt) => do
+                                 let leftTrPc = readI32At tgcBase (dh.offOrigTrail + (leftSt * dh.maxOrigBranch + origBrInt) * 4)
+                                 tg <- detRunTrailingGuards tgcBase hdr dh toks tokCount textLen st.vmPos la st.vmLayoutCol leftTrPc
+                                 case tg of
+                                   Left err    => pure (Left (Left err))
+                                   Right lCol1 => do
+                                     let nextPc = readI32At tgcBase (dh.offBrStart + ledGBr * 4)
+                                     _ <- replaceSTVec stack (cast st.vmSp)
+                                            ({ fKind := FRAME_PRATT_LED, fPc := nextPc, fGlobalBr := ledGBr } fr)
+                                     pure (Right ({ vmLayoutCol := lCol1, vmEvs := evs1 } st))
+                               Nothing => do
+                                 let trailPc = readI32At tgcBase (dh.offBrTrail + fr.fGlobalBr * 4)
+                                 tg <- detRunTrailingGuards tgcBase hdr dh toks tokCount textLen st.vmPos la st.vmLayoutCol trailPc
+                                 case tg of
+                                   Left err => pure (Left (Left err))
+                                   Right _  => do
+                                     _ <- popSTVec stack
+                                     pure (Right ({ vmSp          := st.vmSp - 1
+                                                  , vmLayoutCol   := fr.fSavedL
+                                                  , vmLastPrattP  := st.vmPos
+                                                  , vmLastPrattSt := fr.fState
+                                                  , vmLastPrattBr := origBrInt
+                                                  , vmEvs         := evs1
+                                                  } st))
+                       else if op == OP_FORBID_NEXT
+                         then do
+                           let lo = readU32At tgcBase (dh.offRhs + (pc + 1) * 4)
+                           let hi = readU32At tgcBase (dh.offRhs + (pc + 2) * 4)
+                           la <- stPeekLa dh toks tokCount st.vmPos
+                           let hit = if la >= dh.nTok then False
+                                     else if la < 32 then (lo .&. prim__shl_Bits32 1 (cast la)) /= 0
+                                     else if la < 64 then (hi .&. prim__shl_Bits32 1 (cast (la - 32))) /= 0
+                                     else False
+                           if hit
+                             then do
+                               err <- detSyntaxErr tgcBase hdr toks tokCount textLen st.vmPos
+                                                   (detExpectedFromSmallMask tgcBase dh lo hi False)
+                               pure (Left (Left err))
+                             else do
+                               _ <- replaceSTVec stack (cast st.vmSp) ({ fPc := pc + 3 } fr)
+                               pure (Right st)
+                         else if op == OP_REQUIRE_NEXT
+                           then do
+                             let lo = readU32At tgcBase (dh.offRhs + (pc + 1) * 4)
+                             let hi = readU32At tgcBase (dh.offRhs + (pc + 2) * 4)
+                             la <- stPeekLa dh toks tokCount st.vmPos
+                             let hit = if la >= dh.nTok then False
+                                       else if la < 32 then (lo .&. prim__shl_Bits32 1 (cast la)) /= 0
+                                       else if la < 64 then (hi .&. prim__shl_Bits32 1 (cast (la - 32))) /= 0
+                                       else False
+                             if hit
+                               then do
+                                 _ <- replaceSTVec stack (cast st.vmSp) ({ fPc := pc + 3 } fr)
+                                 pure (Right st)
+                               else do
+                                 err <- detSyntaxErr tgcBase hdr toks tokCount textLen st.vmPos
+                                                     (detExpectedFromSmallMask tgcBase dh lo hi True)
+                                 pure (Left (Left err))
+                           else if op == OP_FORBID_NEXT_WIDE
+                             then do
+                               let gIdx = readI32At tgcBase (dh.offRhs + (pc + 1) * 4)
+                               la <- stPeekLa dh toks tokCount st.vmPos
+                               let hit = if la >= dh.nTok then False else detTestWideBit tgcBase dh gIdx la
+                               if hit
+                                 then do
+                                   err <- detSyntaxErr tgcBase hdr toks tokCount textLen st.vmPos
+                                                       (detExpectedFromWideMask tgcBase dh gIdx False)
+                                   pure (Left (Left err))
+                                 else do
+                                   _ <- replaceSTVec stack (cast st.vmSp) ({ fPc := pc + 2 } fr)
+                                   pure (Right st)
+                             else if op == OP_REQUIRE_NEXT_WIDE
+                               then do
+                                 let gIdx = readI32At tgcBase (dh.offRhs + (pc + 1) * 4)
+                                 la <- stPeekLa dh toks tokCount st.vmPos
+                                 let hit = if la >= dh.nTok then False else detTestWideBit tgcBase dh gIdx la
+                                 if hit
+                                   then do
+                                     _ <- replaceSTVec stack (cast st.vmSp) ({ fPc := pc + 2 } fr)
+                                     pure (Right st)
+                                   else do
+                                     err <- detSyntaxErr tgcBase hdr toks tokCount textLen st.vmPos
+                                                         (detExpectedFromWideMask tgcBase dh gIdx True)
+                                     pure (Left (Left err))
+                               else if op == OP_LAYOUT_CHECK
+                                 then do
+                                   let lCode : Int32 = cast (readU32At tgcBase (dh.offRhs + (pc + 1) * 4))
+                                   lr <- evalDetLayout toks tokCount st.vmPos st.vmLayoutCol (int32ToLayoutOp lCode)
+                                   case lr of
+                                     Right lCol1 => do
+                                       _ <- replaceSTVec stack (cast st.vmSp) ({ fPc := pc + 2 } fr)
+                                       pure (Right ({ vmLayoutCol := lCol1 } st))
+                                     Left (expC, actC) => do
+                                       err <- detLayoutErr toks tokCount textLen st.vmPos expC actC
+                                       pure (Left (Left err))
+                                 else if op == OP_COMMIT
+                                   then do
+                                     _ <- replaceSTVec stack (cast st.vmSp) ({ fPc := pc + 1 } fr)
+                                     pure (Right st)
+                                   else do
+                                     err <- detSyntaxErr tgcBase hdr toks tokCount textLen st.vmPos []
+                                     pure (Left (Left err))
+
+------------------------------------------------------------------------------
+-- Pure Tier 1 GLL + Leo + SPPF Walker (for Non-Deterministic Grammars)
+------------------------------------------------------------------------------
+
+memberWordsList : Int -> List Bits64 -> Bool
+memberWordsList i ws =
   if i < 0 then False
-  else case natToFin (cast i) nTok of
-         Just f  => member f m
-         Nothing => False
-
--- Pure SPPF & Leo types
+  else go (prim__shr_Int i 6) (prim__and_Int i 63) ws
+  where
+    go : Int -> Int -> List Bits64 -> Bool
+    go _ _ [] = False
+    go wIdx bitIdx (w :: rest) =
+      if wIdx == 0
+        then (w .&. prim__shl_Bits64 1 (cast bitIdx)) /= 0
+        else go (wIdx - 1) bitIdx rest
 
 record PFam where
   constructor MkPFam
@@ -862,9 +1864,9 @@ record PLeoStep where
   lsParentStep : Int
 
 data PSppfKind
-  = PLeaf Int Int Int Int       -- tokId, tokPos, startByte, endByte
-  | PInter Int Int Int Int Int  -- stateId, branchIdx, dotPos, leftPos, rightPos
-  | PNonterm Int Int Int Int    -- stateId, origRule, leftPos, rightPos
+  = PLeaf Int Int Int Int
+  | PInter Int Int Int Int Int
+  | PNonterm Int Int Int Int
 
 record PSppfNode where
   constructor MkPSppfNode
@@ -902,13 +1904,13 @@ record PFrontierItem where
   pfLayoutCol : Int
 
 data PWork
-  = PWDesc Int Int Int Int         -- slotId, leftNode, gssId, layoutCol
-  | PWComplete Int Int Int Int Int -- origRule, origBranch, leftNode, rightNode, gssId
-  | PWLeo Int Int Int              -- targetGss, innerStep, tailNode
+  = PWDesc Int Int Int Int
+  | PWComplete Int Int Int Int Int
+  | PWLeo Int Int Int
 
-record PGllCtx (nTok : Nat) where
+record PGllCtx where
   constructor MkPGllCtx
-  pcTable      : PGllTable nTok
+  pcTable      : PGllTable
   pcTokMap     : IntMap PureTok
   pcTokCount   : Int
   pcTextLen    : Int
@@ -923,16 +1925,15 @@ record PGllCtx (nTok : Nat) where
   pcGssMap     : IntMap PGssNode
   pcSppfMap    : IntMap PSppfNode
   pcLeoMap     : IntMap PLeoStep
-  -- Per-step ephemeral maps (reset at each token position):
-  pcGssHere    : IntMap (List (Int, Int))            -- stateId -> [(lCol, gssId)]
-  pcPoppedHere : IntMap Int                          -- gssId -> sppfNodeId
-  pcInterHere  : IntMap (List (Int, Int))            -- parentGss -> [(slotId, sppfNodeId)]
-  pcSeenHere   : IntMap (List (Int, Int, Int))       -- gssId -> [(slotId, leftNode, lCol)]
-  pcFrontier   : IntMap (List PFrontierItem)         -- tokId -> items
+  pcGssHere    : IntMap (List (Int, Int))
+  pcPoppedHere : IntMap Int
+  pcInterHere  : IntMap (List (Int, Int))
+  pcSeenHere   : IntMap (List (Int, Int, Int))
+  pcFrontier   : IntMap (List PFrontierItem)
   pcWork       : SnocList PWork
   pcNewEdges   : SnocList (Int, PGssEdge)
   pcAccept     : Int
-  pcLayoutErr  : Maybe (Int, Int, Int)               -- (byteOff, expCol, actCol)
+  pcLayoutErr  : Maybe (Int, Int, Int, Int) -- (startByte, endByte, expCol, actCol)
 
 evalPureLayout : IntMap PureTok -> Int -> Int -> Int -> LayoutOp -> Either (Int, Int) Int
 evalPureLayout tokMap tokCount pos activeCol op =
@@ -963,7 +1964,7 @@ pSeenContains _ _ _ [] = False
 pSeenContains sl lf lc ((s0, l0, c0) :: rest) =
   if s0 == sl && l0 == lf && c0 == lc then True else pSeenContains sl lf lc rest
 
-pEnqueueDesc : Int -> Int -> Int -> Int -> PGllCtx nTok -> PGllCtx nTok
+pEnqueueDesc : Int -> Int -> Int -> Int -> PGllCtx -> PGllCtx
 pEnqueueDesc slotId left gssId lCol ctx =
   let old = fromMaybe [] (imLookup gssId ctx.pcSeenHere)
   in if pSeenContains slotId left lCol old
@@ -972,7 +1973,7 @@ pEnqueueDesc slotId left gssId lCol ctx =
             , pcWork := ctx.pcWork :< PWDesc slotId left gssId lCol
             } ctx
 
-pAddFrontier : Int -> PFrontierItem -> PGllCtx nTok -> PGllCtx nTok
+pAddFrontier : Int -> PFrontierItem -> PGllCtx -> PGllCtx
 pAddFrontier tokId item ctx =
   let old = fromMaybe [] (imLookup tokId ctx.pcFrontier)
   in { pcFrontier := imInsert tokId (item :: old) ctx.pcFrontier } ctx
@@ -981,7 +1982,7 @@ pLookupPairList : Int -> List (Int, Int) -> Maybe Int
 pLookupPairList _ [] = Nothing
 pLookupPairList k ((k0, v0) :: rest) = if k0 == k then Just v0 else pLookupPairList k rest
 
-pInternInter : Int -> Int -> Int -> Int -> Int -> Int -> PGllCtx nTok -> (Int, PGllCtx nTok)
+pInternInter : Int -> Int -> Int -> Int -> Int -> Int -> PGllCtx -> (Int, PGllCtx)
 pInternInter slotId parentGss origRule origBranch left right ctx =
   if not ctx.pcBuildSppf
     then (0, ctx)
@@ -1007,7 +2008,7 @@ pInternInter slotId parentGss origRule origBranch left right ctx =
                       , pcInterHere := imInsert parentGss ((slotId, nid) :: oldList) ctx.pcInterHere
                       } ctx)
 
-pPushCont : Int -> Int -> Int -> Int -> Int -> PGllCtx nTok -> PGllCtx nTok
+pPushCont : Int -> Int -> Int -> Int -> Int -> PGllCtx -> PGllCtx
 pPushCont nextSlot left parentGss child lCol ctx =
   let sl = pSlotAt ctx.pcTable nextSlot
   in if sl.isEnd
@@ -1018,11 +2019,11 @@ pPushCont nextSlot left parentGss child lCol ctx =
            let (interId, ctx1) = pInternInter nextSlot parentGss sl.origRule sl.origBranch left child ctx
            in pEnqueueDesc nextSlot interId parentGss lCol ctx1
 
-pSeedBranches : {nTok : Nat} -> Int -> Int -> List (PGllBranch nTok) -> PGllCtx nTok -> PGllCtx nTok
+pSeedBranches : Int -> Int -> List PGllBranch -> PGllCtx -> PGllCtx
 pSeedBranches _ _ [] ctx = ctx
 pSeedBranches gssId lCol (br :: rest) ctx =
   let admit = if not ctx.pcPrune then True
-              else if ctx.pcCurTok >= 0 then memberIntMask ctx.pcCurTok br.predictMask
+              else if ctx.pcCurTok >= 0 then memberWordsList ctx.pcCurTok br.predictWords
               else br.isNullable
       ctx1 = if not admit
                then ctx
@@ -1033,13 +2034,13 @@ pSeedBranches gssId lCol (br :: rest) ctx =
                         if not ctx.pcPrune || ctx.pcCurTok == t
                           then pAddFrontier t (MkPFrontierItem br.firstSlot (-1) gssId lCol) ctx
                           else ctx
-                      PSlotEnd        => pEnqueueDesc br.firstSlot (-1) gssId lCol ctx
-                      PSlotCall _     => pEnqueueDesc br.firstSlot (-1) gssId lCol ctx
-                      PSlotGuard _ _  => pEnqueueDesc br.firstSlot (-1) gssId lCol ctx
-                      PSlotControl _  => pEnqueueDesc br.firstSlot (-1) gssId lCol ctx
+                      PSlotEnd       => pEnqueueDesc br.firstSlot (-1) gssId lCol ctx
+                      PSlotCall _    => pEnqueueDesc br.firstSlot (-1) gssId lCol ctx
+                      PSlotGuard _ _ => pEnqueueDesc br.firstSlot (-1) gssId lCol ctx
+                      PSlotControl _ => pEnqueueDesc br.firstSlot (-1) gssId lCol ctx
   in pSeedBranches gssId lCol rest ctx1
 
-pGssFor : {nTok : Nat} -> Int -> Int -> PGllCtx nTok -> (Int, Bool, PGllCtx nTok)
+pGssFor : Int -> Int -> PGllCtx -> (Int, Bool, PGllCtx)
 pGssFor stateId lCol ctx =
   let keyCol = if ctx.pcTable.usesLayout then lCol else (-1)
       oldList = fromMaybe [] (imLookup stateId ctx.pcGssHere)
@@ -1060,7 +2061,7 @@ pHasEdge : Int -> Int -> Int -> List PGssEdge -> Bool
 pHasEdge _ _ _ [] = False
 pHasEdge ns lf par (e :: es) = if edgeEq ns lf par e then True else pHasEdge ns lf par es
 
-pProcessDesc : {nTok : Nat} -> Int -> Int -> Int -> Int -> PGllCtx nTok -> PGllCtx nTok
+pProcessDesc : Int -> Int -> Int -> Int -> PGllCtx -> PGllCtx
 pProcessDesc slotId left gssId lCol ctx =
   let sl = pSlotAt ctx.pcTable slotId
   in case sl.kind of
@@ -1070,8 +2071,8 @@ pProcessDesc slotId left gssId lCol ctx =
          if not ctx.pcPrune || ctx.pcCurTok == t
            then pAddFrontier t (MkPFrontierItem slotId left gssId lCol) ctx
            else ctx
-       PSlotGuard positive mask =>
-         let hit = if ctx.pcCurTok >= 0 then memberIntMask ctx.pcCurTok mask else False
+       PSlotGuard positive ws =>
+         let hit = if ctx.pcCurTok >= 0 then memberWordsList ctx.pcCurTok ws else False
              ok  = if positive then hit else not hit
          in if ok then pEnqueueDesc (slotId + 1) left gssId lCol ctx else ctx
        PSlotControl op =>
@@ -1080,10 +2081,10 @@ pProcessDesc slotId left gssId lCol ctx =
              case evalPureLayout ctx.pcTokMap ctx.pcTokCount ctx.pcPos lCol lop of
                Right lCol1 => pEnqueueDesc (slotId + 1) left gssId lCol1 ctx
                Left (expC, actC) =>
-                 let off = case imLookup ctx.pcPos ctx.pcTokMap of
-                             Just tk => tk.startByte
-                             Nothing => ctx.pcTextLen
-                 in { pcLayoutErr := Just (off, expC, actC) } ctx
+                 let (sb, eb) = case imLookup ctx.pcPos ctx.pcTokMap of
+                                  Just tk => (tk.startByte, tk.endByte)
+                                  Nothing => (ctx.pcTextLen, ctx.pcTextLen)
+                 in { pcLayoutErr := Just (sb, eb, expC, actC) } ctx
            Commit       => pEnqueueDesc (slotId + 1) left gssId lCol ctx
            WithFlag _ _ => pEnqueueDesc (slotId + 1) left gssId lCol ctx
            Label _      => pEnqueueDesc (slotId + 1) left gssId lCol ctx
@@ -1109,7 +2110,7 @@ pProcessDesc slotId left gssId lCol ctx =
                                 Just poppedNid => pPushCont nextSl left gssId poppedNid lCol ctx2
                                 Nothing        => ctx2
 
-pPopEdges : Int -> List PGssEdge -> PGllCtx nTok -> PGllCtx nTok
+pPopEdges : Int -> List PGssEdge -> PGllCtx -> PGllCtx
 pPopEdges _ [] ctx = ctx
 pPopEdges nid (e :: rest) ctx =
   let ctx1 = if e.peLeoTarget >= 0
@@ -1117,7 +2118,7 @@ pPopEdges nid (e :: rest) ctx =
                else pPushCont e.peNextSlot e.peLeftNode e.peParentGss nid e.peLayoutCol ctx
   in pPopEdges nid rest ctx1
 
-pCompleteWith : Int -> Maybe PFam -> Maybe PLeoFam -> PGllCtx nTok -> PGllCtx nTok
+pCompleteWith : Int -> Maybe PFam -> Maybe PLeoFam -> PGllCtx -> PGllCtx
 pCompleteWith gssId mFam mLeo ctx =
   case imLookup gssId ctx.pcPoppedHere of
     Just existing =>
@@ -1154,7 +2155,7 @@ pCompleteWith gssId mFam mLeo ctx =
            Nothing => ctx2
            Just g  => pPopEdges nid g.pgEdges ctx2
 
-pRunClosure : {nTok : Nat} -> PGllCtx nTok -> PGllCtx nTok
+pRunClosure : PGllCtx -> PGllCtx
 pRunClosure ctx0 =
   let q0 = ctx0.pcWork <>> []
       c0 = { pcWork := [<] } ctx0
@@ -1162,7 +2163,7 @@ pRunClosure ctx0 =
        Left done    => done
        Right (_, c) => c
   where
-    step : (List PWork, PGllCtx nTok) -> Either (PGllCtx nTok) (List PWork, PGllCtx nTok)
+    step : (List PWork, PGllCtx) -> Either PGllCtx (List PWork, PGllCtx)
     step ([], ctx) =
       case ctx.pcWork <>> [] of
         []   => Left ctx
@@ -1185,7 +2186,7 @@ pUpdateEdgeLeo ns lf par tgt stepId (e :: rest) =
     then MkPGssEdge e.peNextSlot e.peLeftNode e.peParentGss e.peLayoutCol tgt stepId :: rest
     else e :: pUpdateEdgeLeo ns lf par tgt stepId rest
 
-pFinalizeLeo : List (Int, PGssEdge) -> PGllCtx nTok -> PGllCtx nTok
+pFinalizeLeo : List (Int, PGssEdge) -> PGllCtx -> PGllCtx
 pFinalizeLeo [] ctx = ctx
 pFinalizeLeo ((vId, e) :: rest) ctx =
   let slE = pSlotAt ctx.pcTable e.peNextSlot
@@ -1236,7 +2237,7 @@ pFinalizeLeo ((vId, e) :: rest) ctx =
                   [] => pFinalizeLeo rest ctx
                   (_ :: _ :: _) => pFinalizeLeo rest ctx
 
-pAdvanceFrontier : Int -> List PFrontierItem -> PGllCtx nTok -> PGllCtx nTok
+pAdvanceFrontier : Int -> List PFrontierItem -> PGllCtx -> PGllCtx
 pAdvanceFrontier _ [] ctx = ctx
 pAdvanceFrontier leafId (it :: rest) ctx =
   let ctx1 = pPushCont (it.pfSlot + 1) it.pfLeftNode it.pfGssId leafId it.pfLayoutCol ctx
@@ -1260,8 +2261,7 @@ pExpectedFromFrontier fMap =
             (the (SnocList Bits32) [<])
             fMap <>> []
 
-runPureGll : {nTok : Nat} -> Bool -> Bool -> PGllTable nTok -> IntMap PureTok ->
-             Int -> Int -> (Bool, PGllCtx nTok)
+runPureGll : Bool -> Bool -> PGllTable -> IntMap PureTok -> Int -> Int -> (Bool, PGllCtx)
 runPureGll prune buildSppf tbl tokMap tokCount textLen =
   let curTok0 = pPeekTok tokMap 0
       ctx0 = MkPGllCtx tbl tokMap tokCount textLen prune buildSppf 0 curTok0 0 0 0 0
@@ -1275,7 +2275,7 @@ runPureGll prune buildSppf tbl tokMap tokCount textLen =
        Left res => res
        Right (_, finalCtx) => (finalCtx.pcAccept >= 0, finalCtx)
   where
-    tokenStep : (Int, PGllCtx nTok) -> Either (Bool, PGllCtx nTok) (Int, PGllCtx nTok)
+    tokenStep : (Int, PGllCtx) -> Either (Bool, PGllCtx) (Int, PGllCtx)
     tokenStep (pos, ctx) =
       if pos >= tokCount
         then Left (ctx.pcAccept >= 0, ctx)
@@ -1313,14 +2313,9 @@ runPureGll prune buildSppf tbl tokMap tokCount textLen =
                          step3 = pFinalizeLeo (step2.pcNewEdges <>> []) step2
                      in Right (nextPos, step3)
 
--- Pure iterative SPPF walker (exact post-order TapeEvent extraction + ambiguity check)
-
 data PWalkTask
   = PTaskVisit Int
   | PTaskReduce Int Int Bits32 Bits32
-
-clampByte : Int -> Int -> Int -> Int
-clampByte lo hi x = if x < lo then lo else if x > hi then hi else x
 
 spanBytesPure : IntMap PureTok -> Int -> Int -> Int -> Int -> (Bits32, Bits32)
 spanBytesPure tokMap tokCount textLen leftPos rightPos =
@@ -1350,10 +2345,7 @@ unwindLeoPure leoMap startStepId =
              Just st => Right (st.lsParentStep, st :: acc)
 
 pushLeoTasks : IntMap PureTok -> Int -> Int -> Int -> List PLeoStep -> List PWalkTask -> List PWalkTask
-pushLeoTasks tokMap tokCount textLen rightPos outerFirst stack =
-  -- Push TaskReduce outermost-first onto stack so innermost pops first,
-  -- then caller pushes tailNode, then leftChildren innermost-first so outermost visits first.
-  go outerFirst stack
+pushLeoTasks tokMap tokCount textLen rightPos outerFirst stack = go outerFirst stack
   where
     go : List PLeoStep -> List PWalkTask -> List PWalkTask
     go [] stk = stk
@@ -1367,20 +2359,20 @@ pushLeoLefts (s :: rest) stk =
   let stk1 = if s.lsLeftChild >= 0 then PTaskVisit s.lsLeftChild :: stk else stk
   in pushLeoLefts rest stk1
 
-walkPureSppf : PGllCtx nTok -> Either KernelErr (List TapeEvent)
-walkPureSppf ctx =
+walkPureSppfQuads : PGllCtx -> Either KernelErr (List Bits32)
+walkPureSppfQuads ctx =
   if ctx.pcAccept < 0
-    then Left (ErrParse (cast ctx.pcTextLen) "no accepting derivation" [])
+    then Left (ErrParse (cast ctx.pcTextLen) (cast ctx.pcTextLen) "no accepting derivation" [])
     else
-      case whilePure 28 ([PTaskVisit ctx.pcAccept], the (SnocList TapeEvent) [<]) step of
+      case whilePure 28 ([PTaskVisit ctx.pcAccept], the (SnocList Bits32) [<]) step of
         Left res       => res
         Right (_, acc) => Right (acc <>> [])
   where
-    step : (List PWalkTask, SnocList TapeEvent) ->
-           Either (Either KernelErr (List TapeEvent)) (List PWalkTask, SnocList TapeEvent)
+    step : (List PWalkTask, SnocList Bits32) ->
+           Either (Either KernelErr (List Bits32)) (List PWalkTask, SnocList Bits32)
     step ([], acc) = Left (Right (acc <>> []))
     step (PTaskReduce origR origB sb eb :: stk, acc) =
-      Right (stk, acc :< TapeReduce (cast origR) (cast origB) sb eb)
+      Right (stk, acc :< (hdt1TagMask .|. (cast origR .&. hdt1IdMask)) :< cast origB :< sb :< eb)
     step (PTaskVisit nid :: stk, acc) =
       case imLookup nid ctx.pcSppfMap of
         Nothing => Right (stk, acc)
@@ -1389,7 +2381,7 @@ walkPureSppf ctx =
             PLeaf tokId _ sByte eByte =>
               let s1 = clampByte 0 ctx.pcTextLen sByte
                   e1 = clampByte s1 ctx.pcTextLen eByte
-              in Right (stk, acc :< TapeTok (cast tokId) 0 (cast s1) (cast e1))
+              in Right (stk, acc :< (cast tokId .&. hdt1IdMask) :< 0 :< cast s1 :< cast e1)
             PInter _ _ _ leftPos rightPos =>
               case nd.pnFams of
                 [] => Right (stk, acc)
@@ -1419,109 +2411,80 @@ walkPureSppf ctx =
                      in Right (stk3, acc)
                    ([], []) => Right (stk, acc)
 
-buildPureParseError : {nTok : Nat} -> Vect nTok DecTok -> PGllTable nTok ->
-                      IntMap PureTok -> Int -> Int -> Maybe (Int, Int, Int) -> KernelErr
-buildPureParseError toks tbl tokMap tokCount textLen mLayoutErr =
+buildPureParseError : Cursor -> TgcHeader -> PGllTable ->
+                      IntMap PureTok -> Int -> Int -> Maybe (Int, Int, Int, Int) -> KernelErr
+buildPureParseError tgcBase hdr tbl tokMap tokCount textLen mLayoutErr =
   let (_, errCtx) = runPureGll False False tbl tokMap tokCount textLen
       expected = pExpectedFromFrontier errCtx.pcFrontier
   in case errCtx.pcLayoutErr <|> mLayoutErr of
-       Just (off, expC, actC) =>
-         ErrParse (cast off) ("invalid indentation: expected col " ++ show expC ++ ", got " ++ show actC) expected
+       Just (sb, eb, expC, actC) =>
+         ErrParse (cast sb) (cast eb)
+                  ("invalid indentation: expected col " ++ show expC ++ ", got " ++ show actC) expected
        Nothing =>
          if errCtx.pcPos < tokCount
            then case imLookup errCtx.pcPos tokMap of
                   Just tk =>
-                    let foundName = case natToFin (cast tk.tokId) nTok of
-                                      Just f  => (index f toks).name
-                                      Nothing => "token#" ++ show tk.tokId
-                    in ErrParse (cast tk.startByte) ("unexpected " ++ foundName) expected
-                  Nothing => ErrParse (cast textLen) "unexpected end of input" expected
-           else ErrParse (cast textLen) "unexpected end of input" expected
-
-------------------------------------------------------------------------------
--- Pure Bit-Exact `"HDT1"` Binary Encoder & Verifier
-------------------------------------------------------------------------------
-
-pushU32LE : Bits32 -> SnocList Bits8 -> SnocList Bits8
-pushU32LE w acc =
-  acc :< cast (w .&. 0xff)
-      :< cast (prim__shr_Bits32 w 8  .&. 0xff)
-      :< cast (prim__shr_Bits32 w 16 .&. 0xff)
-      :< cast (prim__shr_Bits32 w 24 .&. 0xff)
-
-pushU64LE : Bits64 -> SnocList Bits8 -> SnocList Bits8
-pushU64LE w acc =
-  let lo : Bits32 = cast (w .&. 0xffffffff)
-      hi : Bits32 = cast (prim__shr_Bits64 w 32 .&. 0xffffffff)
-  in pushU32LE hi (pushU32LE lo acc)
-
-pushEventsLE : List TapeEvent -> SnocList Bits8 -> SnocList Bits8
-pushEventsLE [] acc = acc
-pushEventsLE (TapeTok tid aux sb eb :: rest) acc =
-  let acc1 = pushU32LE eb (pushU32LE sb (pushU32LE aux (pushU32LE (tid .&. hdt1IdMask) acc)))
-  in pushEventsLE rest acc1
-pushEventsLE (TapeReduce rid bidx sb eb :: rest) acc =
-  let acc1 = pushU32LE eb (pushU32LE sb (pushU32LE bidx (pushU32LE (hdt1TagMask .|. (rid .&. hdt1IdMask)) acc)))
-  in pushEventsLE rest acc1
-
-pushPackedTail : Cursor -> SnocList Bits8 -> SnocList Bits8
-pushPackedTail c0 acc0 =
-  case whilePure 28 (c0, acc0) step of
-    Left out       => out
-    Right (_, acc) => acc
-  where
-    step : (Cursor, SnocList Bits8) -> Either (SnocList Bits8) (Cursor, SnocList Bits8)
-    step (c, acc) =
-      case byte c of
-        Left _        => Left acc
-        Right (b, c1) => Right (c1, acc :< b)
-
-encodeHdt1Pure : Bits32 -> Sha256Digest -> List TapeEvent -> Packed -> List Bits8
-encodeHdt1Pure flags sha events input =
-  let c0 = cursor input
-      textLen : Bits32 = cast (remaining c0)
-      evCount : Bits32 = cast (length events)
-      h0 = pushU32LE hdt1Magic [<]
-      h1 = pushU32LE flags h0
-      h2 = pushU64LE sha.w3 (pushU64LE sha.w2 (pushU64LE sha.w1 (pushU64LE sha.w0 h1)))
-      h3 = pushU32LE textLen (pushU32LE evCount h2)
-      h4 = pushEventsLE events h3
-      h5 = pushPackedTail c0 h4
-  in h5 <>> []
-
-computeSpecHadalHash : (ds : DecodedSpec) -> VerifiedGrammar ds.nTok ->
-                       CompiledDfa ds.nTok -> Sha256Digest
-computeSpecHadalHash ds vg dfa =
-  let opts = MkLarkOptions HadalLark False Nothing
-               (tokNameLookup ds.toks) (ruleNameLookup ds.ruleNames)
-      rxFn : Fin ds.nTok -> Rx = \i => (index i ds.toks).rx
-  in case emitLarkFin opts vg dfa rxFn of
-       Right cert => larkGrammarHash cert
-       Left _     => zeroSha256
+                    let foundName = readTgcTokName tgcBase hdr tk.tokId
+                    in ErrParse (cast tk.startByte) (cast tk.endByte) ("unexpected " ++ foundName) expected
+                  Nothing => ErrParse (cast textLen) (cast textLen) "unexpected end of input" expected
+           else ErrParse (cast textLen) (cast textLen) "unexpected end of input" expected
 
 ------------------------------------------------------------------------------
 -- Five Exported Freestanding Wasm64 `idris2ts` Entry Points
 ------------------------------------------------------------------------------
 
-tierToBits8 : ExecTier -> Bits8
-tierToBits8 Tier0A_Fused  = 0
-tierToBits8 Tier0B_Direct = 1
-tierToBits8 Tier1_Gll     = 2
+detErrMsg : DetBuildErr -> String
+detErrMsg NotDeterministic = "grammar is not deterministic"
+detErrMsg TableTooLarge    = "deterministic dispatch table exceeds bounds"
+detErrMsg AllocFailed      = "buffer allocation failed"
 
 export
-checkSpec : (spec : Packed) -> Either KernelErr CompileInfo
-checkSpec spec = do
-  ds <- decodeSpec spec
+compileSpec : (spec : Packed) -> Either KernelErr CompiledSpec
+compileSpec spec = do
+  ds  <- decodeSpec spec
   dfa <- compileDecodedLexer ds
-  vg <- compileDecodedGrammar ds dfa
-  let flat = verifiedFlat vg
-  Right (MkCompileInfo
-    (tierToBits8 (verifiedTier vg))
-    (verifiedIsDet vg)
-    (cast flat.nStates)
-    (cast dfa.nStates)
-    (cast dfa.nClasses)
-    dfa.hasNonAccCycle)
+  vg  <- compileDecodedGrammar ds dfa
+  let nStDfa : Int = cast dfa.nStates
+  let nCls   : Int = cast dfa.nClasses
+  let nTokI  : Int = cast ds.nTok
+  if nStDfa >= 32767 || nTokI >= 16383
+    then Left (ErrGrammar "DFA exceeds TGC1 compact table bounds")
+    else do
+      let flat  = verifiedFlat vg
+      let isDet = verifiedIsDet vg
+      let tierB = tierToBits8 (verifiedTier vg)
+      let flags : Bits32 = (if isDet then 1 else 0)
+                       .|. (if flat.usesLayout then 2 else 0)
+                       .|. (if dfa.hasNonAccCycle then 4 else 0)
+      let offTr  = tgc1TransOff
+      let offNm  = offTr + nStDfa * nCls * 4
+      let (nmLen, nmBytes) = encodeTokNames (cursor spec) (toList ds.toks) 0 [<]
+      let offSyn = offNm + nmLen
+      let hdrBytes =
+            pushU32LE (cast offSyn) $
+            pushU32LE (cast offNm) $
+            pushU32LE (cast offTr) $
+            pushI32LE dfa.startState $
+            pushU32LE (cast nCls) $
+            pushU32LE (cast nStDfa) $
+            pushU32LE (cast nTokI) $
+            pushU32LE (cast tierB) $
+            pushU32LE flags $
+            pushU32LE tgc1Magic [<]
+      let a1 = encodeClassLut dfa hdrBytes
+      let a2 = encodeDfaTrans dfa (toList dfa.trans) a1
+      let a3 = pushBytesList (nmBytes <>> []) a2
+      synBytes <- if isDet
+                    then case compilePureDet vg of
+                           Left e     => Left (ErrGrammar (detErrMsg e))
+                           Right prog => Right (encodeDetSection offSyn prog a3 <>> [])
+                    else
+                      let tbl = buildPGllTable vg
+                          nMW : Int = cast (wordCount ds.nTok)
+                      in Right (encodeGllSection nMW tbl a3 <>> [])
+      Right (MkCompiledSpec
+        tierB isDet (cast flat.nStates) (cast dfa.nStates) (cast dfa.nClasses)
+        dfa.hasNonAccCycle synBytes)
 
 decodeDialect : Bits8 -> Either KernelErr LarkDialect
 decodeDialect 0 = Right OpenAiLark
@@ -1532,11 +2495,11 @@ export
 emitLarkFromSpec : (spec : Packed) -> (dialect : Bits8) -> (compact : Bits8) ->
                    Either KernelErr LarkBundle
 emitLarkFromSpec spec dialect compact = do
-  dial <- decodeDialect dialect
+  dial   <- decodeDialect dialect
   isComp <- decodeFlag01 "compact" compact
-  ds <- decodeSpec spec
-  dfa <- compileDecodedLexer ds
-  vg <- compileDecodedGrammar ds dfa
+  ds     <- decodeSpec spec
+  dfa    <- compileDecodedLexer ds
+  vg     <- compileDecodedGrammar ds dfa
   let opts = MkLarkOptions dial isComp Nothing
                (tokNameLookup ds.toks) (ruleNameLookup ds.ruleNames)
   let rxFn : Fin ds.nTok -> Rx = \i => (index i ds.toks).rx
@@ -1569,30 +2532,56 @@ flattenLexTriples (tk :: rest) acc =
   flattenLexTriples rest (acc :< cast tk.tokId :< cast tk.startByte :< cast tk.endByte)
 
 export
-lexTokens : (spec : Packed) -> (input : Packed) -> Either KernelErr (List Bits32)
-lexTokens spec input = do
-  ds <- decodeSpec spec
-  dfa <- compileDecodedLexer ds
-  toks <- lexPure (compilePureDfa dfa) input
-  Right (flattenLexTriples toks [<])
+lexCompiled : (compiled : Packed) -> (input : Packed) -> Either KernelErr (List Bits32)
+lexCompiled compiled input = do
+  let tgcBase = cursor compiled
+  hdr <- readTgcHeader tgcBase
+  let inBase = cursor input
+  let initCap : Nat = cast (max 32 (prim__shr_Int (remaining inBase) 2))
+  runST $ \_ => do
+    tokVec <- newSTVec initCap
+    res <- lexTgcToSTVec tgcBase hdr inBase tokVec
+    case res of
+      Left err => pure (Left err)
+      Right _  => do
+        toks <- toListSTVec tokVec
+        pure (Right (flattenLexTriples toks [<]))
 
 export
-parseToHdt1 : (spec : Packed) -> (input : Packed) -> Either KernelErr (List Bits8)
-parseToHdt1 spec input = do
-  ds <- decodeSpec spec
-  dfa <- compileDecodedLexer ds
-  vg <- compileDecodedGrammar ds dfa
-  toks <- lexPure (compilePureDfa dfa) input
-  let textLen = remaining (cursor input)
-  let (tokCount, tokMap) = pIndexToks 0 toks IMEmpty
-  let tbl = buildPGllTable vg
-  let (ok, ctx) = runPureGll True True tbl tokMap tokCount textLen
-  if not ok
-    then Left (buildPureParseError ds.toks tbl tokMap tokCount textLen ctx.pcLayoutErr)
+parseCompiled : (compiled : Packed) -> (input : Packed) -> Either KernelErr ParsedEvents
+parseCompiled compiled input = do
+  let tgcBase = cursor compiled
+  hdr <- readTgcHeader tgcBase
+  let inBase  = cursor input
+  let textLen = remaining inBase
+  let initCap : Nat = cast (max 32 (prim__shr_Int textLen 2))
+  if hdr.isDeterministic
+    then do
+      dh <- readTgcDetHdr tgcBase hdr
+      runST $ \_ => do
+        tokVec <- newSTVec initCap
+        lr <- lexTgcToSTVec tgcBase hdr inBase tokVec
+        case lr of
+          Left err       => pure (Left err)
+          Right tokCount => runDetTgcST tgcBase hdr dh tokVec tokCount textLen
     else do
-      events <- walkPureSppf ctx
-      let sha = computeSpecHadalHash ds vg dfa
-      Right (encodeHdt1Pure hdt1FlagUnambiguous sha events input)
+      synCur <- case seek hdr.offSyntax tgcBase of
+                  Left e  => Left (wireErr e)
+                  Right c => Right c
+      tbl <- decodeGllSection hdr.nTok hdr.usesLayout synCur
+      toks <- runST $ \_ => do
+                tokVec <- newSTVec initCap
+                lr <- lexTgcToSTVec tgcBase hdr inBase tokVec
+                case lr of
+                  Left err => pure (Left err)
+                  Right _  => Right <$> toListSTVec tokVec
+      let (tokCount, tokMap) = pIndexToks 0 toks IMEmpty
+      let (ok, ctx) = runPureGll True True tbl tokMap tokCount textLen
+      if not ok
+        then Left (buildPureParseError tgcBase hdr tbl tokMap tokCount textLen ctx.pcLayoutErr)
+        else do
+          quads <- walkPureSppfQuads ctx
+          Right (MkParsedEvents hdt1FlagUnambiguous quads)
 
 export
 verifyHdt1Bytes : (expectedSha256Hex : String) -> (tape : Packed) -> Either KernelErr Bits32
@@ -1648,14 +2637,14 @@ verifyHdt1Bytes expectedSha256Hex tape =
             then Left (Right evCount)
             else
               let rec : Either KernelErr (Bits32, Bits32, Cursor) = do
-                    (_, c1)  <- readU32 c
-                    (_, c2)  <- readU32 c1
-                    (sb, c3) <- readU32 c2
-                    (eb, c4) <- readU32 c3
+                    (_, c1)  <- mapLeft tapeErrMap (readU32 c)
+                    (_, c2)  <- mapLeft tapeErrMap (readU32 c1)
+                    (sb, c3) <- mapLeft tapeErrMap (readU32 c2)
+                    (eb, c4) <- mapLeft tapeErrMap (readU32 c3)
                     Right (sb, eb, c4)
               in case rec of
-                   Left _ => Left (Left (ErrTape "truncated HDT1 event record"))
+                   Left e => Left (Left e)
                    Right (sb, eb, cNext) =>
                      if sb > eb || eb > txtLen
-                       then Left (Left (ErrTape ("invalid HDT1 event span at index " ++ show i)))
+                       then Left (Left (ErrTape "HDT1 event span out of bounds"))
                        else Right (i + 1, cNext)

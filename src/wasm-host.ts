@@ -45,7 +45,7 @@ export type WasmModuleSource = WebAssembly.Module | Uint8Array | ArrayBuffer | U
 
 /** Pinned SHA-256 of the bundled `Typecomb.Wasm.Kernel` IDRC v1 contract section. */
 export const KERNEL_CONTRACT_SHA256 =
-	"9d39dab263c78451d593bda289f343a80ccac370656634fcf27056abf5ffe4e3"
+	"cbafd1eaa47318367f845c723009bb911a0c1475d2363ebca2f923ef8c465309"
 
 const SCALARS: readonly (string | undefined)[] = [
 	"Unit",
@@ -442,6 +442,28 @@ function buildCodecs(contract: IdrcContract): ReadonlyMap<string, CompiledOp> {
 		}
 		if ("list" in s) {
 			if (s.list === "Bits8") return BYTES_CODEC
+			if (s.list === "Bits32") {
+				return {
+					write(w, xs) {
+						if (!Array.isArray(xs)) throw new TypeError("Expected list")
+						w.u32(xs.length)
+						for (let i = 0; i < xs.length; i += 1) {
+							const x = xs[i]
+							if (typeof x !== "number" || !Number.isInteger(x) || x < 0 || x > 0xffff_ffff)
+								throw new RangeError("Expected Bits32")
+							w.u32(x)
+						}
+					},
+					read(r) {
+						const len = r.u32()
+						const start = r.take(len * 4)
+						const out: number[] = []
+						const dv = r.view
+						for (let i = 0; i < len; i += 1) out.push(dv.getUint32(start + i * 4, true))
+						return out
+					}
+				}
+			}
 			const item = shape(s.list)
 			return {
 				write(w, xs) {

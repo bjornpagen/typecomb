@@ -108,12 +108,15 @@ OP_END : Int32
 OP_END = 9
 
 -- Explicit flat stack frame kinds.
+public export
 FRAME_LL1 : Int32
 FRAME_LL1 = 0
 
+public export
 FRAME_PRATT_NUD : Int32
 FRAME_PRATT_NUD = 1
 
+public export
 FRAME_PRATT_LED : Int32
 FRAME_PRATT_LED = 2
 
@@ -121,6 +124,7 @@ FRAME_PRATT_LED = 2
 FRAME_BYTES : Int
 FRAME_BYTES = 24
 
+public export
 layoutOpToInt32 : LayoutOp -> Int32
 layoutOpToInt32 Block              = 0
 layoutOpToInt32 BlockAfter         = 1
@@ -130,6 +134,7 @@ layoutOpToInt32 CheckAtEnd         = 4
 layoutOpToInt32 CheckContinue      = 5
 layoutOpToInt32 MustContinue       = 6
 
+public export
 int32ToLayoutOp : Int32 -> LayoutOp
 int32ToLayoutOp code =
   if code == 0 then Block
@@ -335,6 +340,7 @@ hasExecutableGuardOrLayout (s :: ss) = case s of
   SymControl Hide         => hasExecutableGuardOrLayout ss
   SymControl (EmitSide _) => hasExecutableGuardOrLayout ss
 
+public export
 record CompiledBranchMeta where
   constructor MkCompiledBranchMeta
   stIdx      : Int
@@ -346,6 +352,29 @@ record CompiledBranchMeta where
   trailStart : Int
   ledLeftSt  : Int
   isLed      : Bool
+
+||| Pure, IO-free compiled representation of Tier 0 LL(1) + Pratt dispatch
+||| tables and bytecode, shared between native `Data.Buffer` (`buildDetTables`)
+||| and the freestanding Wasm64 `TGC1` binary serializer (`Kernel.idr`).
+public export
+record PureDetProgram (nTok : Nat) where
+  constructor MkPureDetProgram
+  nStates        : Int
+  nTokInt        : Int
+  stride         : Int
+  entryState     : Int
+  usesLayout     : Bool
+  totalBranches  : Int
+  maxOrigBranch  : Int
+  stateBases     : List (Int, Int)
+  branchMetas    : List CompiledBranchMeta
+  isPrattStates  : List Bool
+  roleParseFlags : List Bool
+  predictEntries : List (Int, Int)  -- (cellIdx = stIdx * stride + tokOrEof, localBrIdx)
+  ledEntries     : List (Int, Int)  -- (cellIdx = stIdx * stride + tok, localBrIdx)
+  rhsWords       : List Bits32
+  wideMaskWords  : Int
+  wideMasks      : List (BitMask nTok)
 
 record CompileStateAcc (nTok : Nat) where
   constructor MkCompileStateAcc
@@ -514,6 +543,90 @@ maxLocalBranchOf sts =
           foldl (\m1, br => max m1 (cast br.branchIdx)) m st.branches)
         0
         sts
+
+collectMaskEntries : {nTok : Nat} -> (rowOff : Int) -> (brIdx : Int) -> BitMask nTok ->
+                     SnocList (Int, Int) -> SnocList (Int, Int)
+collectMaskEntries rowOff brIdx mask acc =
+  foldSetBits (\s, tFin => s :< (rowOff + finToInt tFin, brIdx)) acc mask
+
+collectStatePredictPure : {nTok : Nat} ->
+                          (g : FlatGrammar nTok) ->
+                          AnalysisResult nTok g.nStates ->
+                          (stride : Int) ->
+                          List (Fin g.nStates) ->
+                          SnocList (Int, Int) ->
+                          SnocList (Int, Int) ->
+                          (List (Int, Int), List (Int, Int))
+collectStatePredictPure _ _ _ [] pAcc lAcc = (pAcc <>> [], lAcc <>> [])
+collectStatePredictPure {nTok} g an stride (stFin :: rest) pAcc lAcc =
+  let stIdx   = finToInt stFin
+      stRec   = index stFin g.states
+      isP     = index stFin an.isPrattState
+      rowOff  = stIdx * stride
+      pairs   = zip stRec.branches (index stFin an.branchPredict)
+      (p1, l1) = goPairs isP stRec.origRule rowOff pairs pAcc lAcc
+  in collectStatePredictPure g an stride rest p1 l1
+  where
+    goPairs : Bool -> Nat -> Int ->
+              List (FlatBranch nTok g.nStates, BitMask nTok) ->
+              SnocList (Int, Int) -> SnocList (Int, Int) ->
+              (SnocList (Int, Int), SnocList (Int, Int))
+    goPairs _ _ _ [] pa la = (pa, la)
+    goPairs isP ownOrig rOff ((br, pMask) :: ps) pa la =
+      let brInt : Int = cast br.branchIdx
+      in if isP
+           then case detSplitLeadingSelf g.states ownOrig br.rhs of
+                  Nothing =>
+                    let pa1 = collectMaskEntries rOff brInt pMask pa
+                        pa2 = if br.isNullable && branchAllowsEof br.rhs
+                                then pa1 :< (rOff + cast nTok, brInt)
+                                else pa1
+                    in goPairs isP ownOrig rOff ps pa2 la
+                  Just (_, suffix) =>
+                    let sFirst = ledSuffixFirst an.nullableState an.firstState suffix
+                        la1    = collectMaskEntries rOff brInt sFirst la
+                    in goPairs isP ownOrig rOff ps pa la1
+           else
+             let pa1 = collectMaskEntries rOff brInt pMask pa
+                 pa2 = if br.isNullable && branchAllowsEof br.rhs
+                         then pa1 :< (rOff + cast nTok, brInt)
+                         else pa1
+             in goPairs isP ownOrig rOff ps pa2 la
+
+||| Pure, IO-free compilation of a certified deterministic `VerifiedGrammar`
+||| into flat LL(1) + Pratt dispatch tables and bytecode.
+export
+compilePureDet : {nTok : Nat} -> VerifiedGrammar nTok -> Either DetBuildErr (PureDetProgram nTok)
+compilePureDet {nTok} vg =
+  withVerifiedGrammar vg $ \g, _, an, mCert =>
+    case mCert of
+      Nothing => Left NotDeterministic
+      Just _ =>
+        let nStInt     : Int = cast g.nStates
+            nTokInt    : Int = cast nTok
+            stride     : Int = nTokInt + 1
+            maxLocal   : Int = maxLocalBranchOf g.states
+            tableCells : Int = nStInt * stride
+        in if nStInt <= 0 || maxLocal >= 32766 || tableCells > 16777216
+             then Left TableTooLarge
+             else
+               let initAcc  = MkCompileStateAcc (MkBytecodeAcc [<] 0 [<] 0) 0 [<] [<]
+                   stFins   = allFinsList g.nStates
+                   compiled = compileAllStates g an.isPrattState stFins initAcc
+                   totalBr  = max 1 compiled.nextGlobBr
+                   maxOrig  = maxOrigBranchOf g.states
+                   wWords   : Int = max 1 (cast (wordCount nTok))
+                   (pEnt, lEnt) = collectStatePredictPure g an stride stFins [<] [<]
+                   isPList  = map (\sf => index sf an.isPrattState) stFins
+                   roleList = map (\tf => case g.roleOf tf of Parse => True; Skip => False) (allFinsList nTok)
+               in Right (MkPureDetProgram
+                    nStInt nTokInt stride (intOf g.entryState) g.usesLayout
+                    totalBr maxOrig
+                    (compiled.stateBases <>> [])
+                    (compiled.branchMetas <>> [])
+                    isPList roleList pEnt lEnt
+                    (compiled.bc.words <>> [])
+                    wWords (compiled.bc.wideList <>> []))
 
 ||| Compile a certified deterministic `VerifiedGrammar nTok` ONCE into flat
 ||| `Buffer`-backed LL(1)+Pratt dispatch tables.

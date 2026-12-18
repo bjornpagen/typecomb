@@ -18,11 +18,15 @@
 		"./hadal": {
 			"types": "./dist/hadal/index.d.ts",
 			"default": "./dist/hadal/index.js"
+		},
+		"./kernel.wasm": {
+			"types": "./dist/wasm/Kernel.idr.wasm.d.ts",
+			"default": "./dist/wasm/Kernel.idr.wasm"
 		}
 	},
 	"scripts": {
 		"prepare": "pnpm build",
-		"build": "rm -rf dist && tsc -p tsconfig.build.json && node -e \"const fs=require('node:fs');fs.mkdirSync('dist/wasm',{recursive:true});fs.copyFileSync('src/wasm/Kernel.idr.wasm','dist/wasm/Kernel.idr.wasm')\"",
+		"build": "rm -rf dist && tsc -p tsconfig.build.json && node -e \"const fs=require('node:fs');fs.mkdirSync('dist/wasm',{recursive:true});fs.copyFileSync('src/wasm/Kernel.idr.wasm','dist/wasm/Kernel.idr.wasm');fs.copyFileSync('src/wasm/Kernel.idr.wasm.d.ts','dist/wasm/Kernel.idr.wasm.d.ts')\"",
 		"typecheck": "tsc -p tsconfig.json --noEmit",
 		"lint": "oxlint --config oxlint.config.ts src test scripts bench",
 		"format": "oxfmt --check .",

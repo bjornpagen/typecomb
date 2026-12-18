@@ -78,13 +78,13 @@ Head-to-head on the exact `idris-llvm` `bench/json-lines` 200k-line corpus (`jso
 
 ### TypeScript + Freestanding Wasm64 Kernel (`pnpm bench`, Node 26, Apple Silicon)
 
-| Workload                                                                     |        Throughput |        Mean |
-| ---------------------------------------------------------------------------- | ----------------: | ----------: |
-| **Tier 0B:** `decodeJsonTrusted` (`json.*` native V8 bypass)                 | **381,825 ops/s** | `0.0026 ms` |
-| **Tier 0C:** Zero-parse `"HDT1"` V8 `evalTape` (JSON ~1 KB)                  |   **8,749 ops/s** |  `0.133 ms` |
-| **End-to-end:** TS → `Kernel.idr.wasm` Precedence Expr parse                 |   **1,053 ops/s** |  `0.954 ms` |
-| **End-to-end:** TS → `Kernel.idr.wasm` `lexTokens` (JSON ~1 KB)              |     **406 ops/s** |  `2.487 ms` |
-| **End-to-end:** TS → `Kernel.idr.wasm` `parseToHdt1 + evalTape` (JSON ~1 KB) |     **262 ops/s** |  `3.826 ms` |
+| Workload                                                                         |        Throughput |        Mean |
+| -------------------------------------------------------------------------------- | ----------------: | ----------: |
+| **Tier 0B:** `decodeJsonTrusted` (`json.*` native V8 bypass)                     | **381,825 ops/s** | `0.0026 ms` |
+| **Tier 0C:** Zero-parse `"HDT1"` V8 `evalTape` (JSON ~1 KB)                      |   **8,749 ops/s** |  `0.133 ms` |
+| **End-to-end:** TS → `Kernel.idr.wasm` Precedence Expr (`Tier0B_Direct`)         |  **13,353 ops/s** |  `0.075 ms` |
+| **End-to-end:** TS → `Kernel.idr.wasm` `lexCompiled` (JSON ~1 KB)                |   **2,521 ops/s** |  `0.397 ms` |
+| **End-to-end:** TS → `Kernel.idr.wasm` `parseCompiled + evalEvents` (JSON ~1 KB) |   **1,612 ops/s** |  `0.620 ms` |
 
 ---
 

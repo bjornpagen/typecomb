@@ -49,10 +49,10 @@ describe("Wasm64 idris2ts host & Kernel.idr.wasm lifecycle", () => {
 		const syncInst = loadIdrisModuleSync(kernelUrl)
 		expect(syncInst.contract.module).toBe("Typecomb.Wasm.Kernel")
 		expect(syncInst.contract.operations.map((o) => o.name)).toEqual([
-			"checkSpec",
+			"compileSpec",
 			"emitLarkFromSpec",
-			"lexTokens",
-			"parseToHdt1",
+			"lexCompiled",
+			"parseCompiled",
 			"verifyHdt1Bytes"
 		])
 		expect(syncInst.contractSha256).toBe(KERNEL_CONTRACT_SHA256)
@@ -67,11 +67,55 @@ describe("Wasm64 idris2ts host & Kernel.idr.wasm lifecycle", () => {
 		expect(scoped.closed).toBe(false)
 		scoped[Symbol.dispose]()
 		expect(scoped.closed).toBe(true)
-		expect(() => scoped.call("checkSpec", new Uint8Array(0))).toThrow(/closed/u)
+		expect(() => scoped.call("compileSpec", new Uint8Array(0))).toThrow(/closed/u)
 
 		// initTypecomb pre-initializes shared singleton cleanly
 		await initTypecomb(kernelUrl)
 		syncInst.close()
+	})
+
+	it("returns exact full-token spans on UnexpectedToken across Tier0A_Fused, Tier0B_Direct, and Tier1_Gll", () => {
+		const T = tokens({
+			Num: /[0-9]+/u,
+			Plus: /\+/u,
+			BadWord: /[a-z_]+/u,
+			Space: { pattern: /[ \t]+/u, skip: true }
+		})
+
+		const DetG = grammar(T).define<{ s: number }>((g) => ({
+			s: seq(g.tok("Num"), g.tok("Plus"), g.tok("Num")).map(
+				([a, , b]) => Number(a.text) + Number(b.text)
+			)
+		}))
+		const DetC = compile(DetG, "s")
+		expect(DetC.tier).toBe("Tier0A_Fused")
+		const detBad = DetC.parse("12 + unexpected_word")
+		expect(detBad._tag).toBe("Rejected")
+		if (detBad._tag === "Rejected" && detBad.error._tag === "UnexpectedToken") {
+			expect(detBad.error.token.kind).toBe("BadWord")
+			expect(detBad.error.token.span).toEqual({ start: 5, end: 20 })
+			expect(detBad.error.token.text).toBe("unexpected_word")
+		} else {
+			throw new Error("Expected UnexpectedToken on Tier0A_Fused")
+		}
+
+		const GllG = grammar(T).define<{ e: number }>((g) => ({
+			e: alt(
+				seq(g.ref("e"), g.tok("Plus"), g.ref("e")).map(([a, , b]) => a + b),
+				g.tok("Num").map((t) => Number(t.text))
+			)
+		}))
+		const GllC = compile(GllG, "e")
+		expect(GllC.tier).toBe("Tier1_Gll")
+		const gllBad = GllC.parse("12 + trailing_bad_tok")
+		expect(gllBad._tag).toBe("Rejected")
+		if (gllBad._tag === "Rejected" && gllBad.error._tag === "UnexpectedToken") {
+			expect(gllBad.error.token.kind).toBe("BadWord")
+			expect(gllBad.error.token.span).toEqual({ start: 5, end: 21 })
+			expect(gllBad.error.token.text).toBe("trailing_bad_tok")
+		} else {
+			throw new Error("Expected UnexpectedToken on Tier1_Gll")
+		}
 	})
 })
 

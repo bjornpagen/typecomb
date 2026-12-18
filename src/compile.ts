@@ -5,7 +5,14 @@ import {
 	type GrammarProblem,
 	type Token
 } from "./errors.ts"
-import { decodeHdt1Header, evalTape, larkBranchKey, type LarkTapeMap } from "./eval/tape.ts"
+import {
+	evalEvents,
+	evalTape,
+	HDT1_FLAG_UNAMBIGUOUS,
+	larkBranchKey,
+	type LarkTapeMap,
+	packHdt1
+} from "./eval/tape.ts"
 import { getGrammarDef, type Grammar } from "./grammar.ts"
 import { asObjectRecord, recoverKind, recoverTokenSet, recoverValue } from "./internal/erased.ts"
 import { JsonSchemaViolation, toJsonSchema } from "./json.ts"
@@ -142,11 +149,11 @@ function grammarProblemFromKernel(err: unknown, entryName: string): GrammarProbl
 
 function callLexTokens(
 	kernel: IdrisModuleInstance,
-	specBytes: Uint8Array,
+	compiledBytes: Uint8Array,
 	tokens: TokenSetInternal,
 	inputBytes: Uint8Array
 ): LexResult<string, string> {
-	const res = kernel.call("lexTokens", specBytes, inputBytes)
+	const res = kernel.call("lexCompiled", compiledBytes, inputBytes)
 	if (res._tag === "Refused") {
 		const off = numOf(unpackKernelErr(res.error).args[0])
 		return { tokens: [], invalid: [{ start: off, end: Math.min(off + 1, inputBytes.byteLength) }] }
@@ -193,10 +200,11 @@ function parseFailureFromKernel<K extends string>(
 		}
 	}
 	const off = numOf(args[0], inputBytes.byteLength)
-	const msg = strOf(args[1], tag)
+	const endOff = numOf(args[1], off)
+	const msg = strOf(args[2], tag)
 	const expected: Expectation<K>[] = []
-	if (Array.isArray(args[2])) {
-		for (const rawId of args[2]) {
+	if (Array.isArray(args[3])) {
+		for (const rawId of args[3]) {
 			const meta = tokens.allTokens[numOf(rawId, -1)]
 			if (meta !== undefined && !meta.isSkip) {
 				expected.push(
@@ -211,7 +219,9 @@ function parseFailureFromKernel<K extends string>(
 	if (msg.startsWith("unexpected ") && !msg.startsWith("unexpected end of input")) {
 		const found = msg.slice(11)
 		if (tokens.kindToId.has(found)) {
-			const span = { start: off, end: Math.min(off + 1, inputBytes.byteLength) }
+			const start = Math.max(0, Math.min(off, inputBytes.byteLength))
+			const end = Math.max(start, Math.min(endOff, inputBytes.byteLength))
+			const span = { start, end }
 			const token = createToken(
 				recoverKind<K>(found),
 				span,
@@ -295,14 +305,22 @@ function callEmitLark<K extends string, T>(
 	}
 }
 
-const tokenSpecCache = new WeakMap<TokenSetInternal, Uint8Array>()
+const tokenCompiledCache = new WeakMap<TokenSetInternal, Uint8Array>()
 registerTokenLexBackend((internal, inputBytes) => {
-	let spec = tokenSpecCache.get(internal)
-	if (spec === undefined) {
-		spec = encodeTokensOnlyTgs1(internal)
-		tokenSpecCache.set(internal, spec)
+	const kernel = getKernelSync()
+	let compiled = tokenCompiledCache.get(internal)
+	if (compiled === undefined) {
+		const spec = encodeTokensOnlyTgs1(internal)
+		const chk = kernel.call("compileSpec", spec)
+		if (chk._tag === "Refused")
+			throw new GrammarError([grammarProblemFromKernel(chk.error, "tokens")])
+		const bytes = recOf(chk.value)?.["compiledBytes"]
+		if (!(bytes instanceof Uint8Array))
+			throw new GrammarError([{ _tag: "KernelError", message: "compileSpec returned no bytes" }])
+		compiled = bytes
+		tokenCompiledCache.set(internal, compiled)
 	}
-	return callLexTokens(getKernelSync(), spec, internal, inputBytes)
+	return callLexTokens(kernel, compiled, internal, inputBytes)
 })
 
 function compileSingleEntry<K extends string, T, SK extends string>(
@@ -316,15 +334,27 @@ function compileSingleEntry<K extends string, T, SK extends string>(
 		options?.strictShadowing !== undefined ? { strictShadowing: options.strictShadowing } : {}
 	)
 	const kernel = options?.kernel ?? getKernelSync()
-	const chk = kernel.call("checkSpec", encoded.specBytes)
+	const chk = kernel.call("compileSpec", encoded.specBytes)
 	if (chk._tag === "Refused") throw new GrammarError([grammarProblemFromKernel(chk.error, entry)])
 	const r = recOf(chk.value)
+	const compiledBytes = r?.["compiledBytes"]
+	if (!(compiledBytes instanceof Uint8Array)) {
+		throw new GrammarError([{ _tag: "KernelError", message: "compileSpec returned no TGC1 bytes" }])
+	}
 	const tier = tierOfCode(numOf(r?.["tier"], 2))
 	const tokenSet = recoverTokenSet<K, SK>(def.tokenSet)
 
-	const runEvalTape = (hdt1: Uint8Array, tapeMap?: LarkTapeMap): ParseResult<K, T> => {
+	let cachedHadalSha256: string | null = null
+	const getHadalSha256 = (): string => {
+		if (cachedHadalSha256 !== null) return cachedHadalSha256
+		const lark = callEmitLark<K, T>(kernel, encoded, { dialect: "hadal-lark", compact: false })
+		cachedHadalSha256 = lark._tag === "Ok" ? lark.artifact.sha256 : "0".repeat(64)
+		return cachedHadalSha256
+	}
+
+	const catchJsonViolation = (fn: () => ParseResult<K, T>): ParseResult<K, T> => {
 		try {
-			return evalTape<K, T>(def.tokens, encoded.actions, entry, hdt1, tapeMap)
+			return fn()
 		} catch (err) {
 			if (err instanceof JsonSchemaViolation) {
 				return {
@@ -342,32 +372,62 @@ function compileSingleEntry<K extends string, T, SK extends string>(
 		}
 	}
 
-	const runParseToHdt1 = (input: string | Uint8Array): ParseResult<K, Uint8Array> => {
-		const bytes = encodeUtf8(input)
-		const res = kernel.call("parseToHdt1", encoded.specBytes, bytes)
+	const runEvalTape = (hdt1: Uint8Array, tapeMap?: LarkTapeMap): ParseResult<K, T> =>
+		catchJsonViolation(() => evalTape<K, T>(def.tokens, encoded.actions, entry, hdt1, tapeMap))
+
+	const runParseEvents = (
+		bytes: Uint8Array
+	): ParseResult<K, { readonly flags: number; readonly events: readonly number[] }> => {
+		const res = kernel.call("parseCompiled", compiledBytes, bytes)
 		if (res._tag === "Refused")
 			return parseFailureFromKernel<K>(res.error, encoded, def.tokens, bytes)
-		const hdr = res.value instanceof Uint8Array ? decodeHdt1Header(res.value) : null
-		if (!(res.value instanceof Uint8Array) || hdr === null) {
+		const rec = recOf(res.value)
+		const flags = numOf(rec?.["flags"], HDT1_FLAG_UNAMBIGUOUS)
+		const rawEvents = rec?.["events"]
+		if (!Array.isArray(rawEvents)) {
 			return {
 				_tag: "Rejected",
 				error: { _tag: "UnexpectedEnd", offset: 0, expected: [], context: [] }
 			}
 		}
-		if (hdr.ambiguous) {
+		if ((flags & HDT1_FLAG_UNAMBIGUOUS) === 0) {
 			return {
 				_tag: "Ambiguous",
 				ambiguity: { rule: entry, span: { start: 0, end: bytes.byteLength }, reason: "no_resolver" }
 			}
 		}
-		return { _tag: "Parsed", value: res.value, span: { start: 0, end: hdr.textByteLen } }
+		return {
+			_tag: "Parsed",
+			value: { flags, events: recoverValue<readonly number[]>(rawEvents) },
+			span: { start: 0, end: bytes.byteLength }
+		}
+	}
+
+	const runParseToHdt1 = (input: string | Uint8Array): ParseResult<K, Uint8Array> => {
+		const bytes = encodeUtf8(input)
+		const evRes = runParseEvents(bytes)
+		if (evRes._tag !== "Parsed") return evRes
+		const tape = packHdt1(evRes.value.flags, getHadalSha256(), evRes.value.events, bytes)
+		return { _tag: "Parsed", value: tape, span: { start: 0, end: bytes.byteLength } }
 	}
 
 	const runParse = (input: string | Uint8Array): ParseResult<K, T> => {
-		const tapeRes = runParseToHdt1(input)
-		if (tapeRes._tag === "Parsed") return runEvalTape(tapeRes.value)
-		if (tapeRes._tag === "Rejected" || tapeRes._tag === "Ambiguous") return tapeRes
-		return assertNever(tapeRes)
+		const bytes = encodeUtf8(input)
+		const evRes = runParseEvents(bytes)
+		if (evRes._tag === "Parsed") {
+			return catchJsonViolation(() =>
+				evalEvents<K, T>(
+					def.tokens,
+					encoded.actions,
+					entry,
+					evRes.value.flags,
+					evRes.value.events,
+					bytes
+				)
+			)
+		}
+		if (evRes._tag === "Rejected" || evRes._tag === "Ambiguous") return evRes
+		return assertNever(evRes)
 	}
 
 	return {
@@ -380,7 +440,7 @@ function compileSingleEntry<K extends string, T, SK extends string>(
 		tokens: tokenSet,
 		specBytes: encoded.specBytes,
 		lex(input: string | Uint8Array): LexResult<K, SK> {
-			const raw = callLexTokens(kernel, encoded.specBytes, def.tokens, encodeUtf8(input))
+			const raw = callLexTokens(kernel, compiledBytes, def.tokens, encodeUtf8(input))
 			return {
 				tokens: raw.tokens.map((t) =>
 					createToken(recoverKind<K>(t.kind), t.span, t.bytes, t.origin)
@@ -390,9 +450,24 @@ function compileSingleEntry<K extends string, T, SK extends string>(
 		},
 		parse: runParse,
 		parseToHdt1: runParseToHdt1,
-		recognize: (input) =>
-			(encoded.jsonRootSchema !== null ? runParse(input) : runParseToHdt1(input))._tag === "Parsed",
-		toLark: (larkOptions) => callEmitLark<K, T>(kernel, encoded, larkOptions),
+		recognize: (input) => {
+			const bytes = encodeUtf8(input)
+			return (
+				(encoded.jsonRootSchema !== null ? runParse(bytes) : runParseEvents(bytes))._tag ===
+				"Parsed"
+			)
+		},
+		toLark: (larkOptions) => {
+			const res = callEmitLark<K, T>(kernel, encoded, larkOptions)
+			if (
+				res._tag === "Ok" &&
+				(larkOptions?.dialect ?? "hadal-lark") === "hadal-lark" &&
+				!larkOptions?.compact
+			) {
+				cachedHadalSha256 = res.artifact.sha256
+			}
+			return res
+		},
 		evalTape: runEvalTape,
 		decodeTape: runEvalTape
 	}
