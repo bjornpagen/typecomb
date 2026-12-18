@@ -1,111 +1,155 @@
 # typecomb
 
-**Total, multi-tier typed parser combinators over a general context-free parsing engine for Node 26 / TypeScript 7 — with symbolic Boolean derivative lexing, A\*+CPCT+ recovery, lossless Red-Green CSTs, and certified OpenAI-compatible Lark serialization for [`hadal`](../hadal) and OpenAI Responses API grammar-constrained decoding.**
+**Bilingual (first-class Idris 2 + ultra-lean TypeScript 7) total, multi-tier parser-combinator compiler — one formally verified `%default total` Idris 2 core compiling to native ARM64/x86-64 via `idris-llvm`, upstream stock Idris 2 (`0.8.0`), and a zero-import freestanding Wasm64+SIMD128 `idris2ts` kernel for Node 26 / browsers.**
 
-- **Zero runtime dependencies.** Zero `eval` / `new Function` / runtime codegen.
-- **0BSD licensed.**
-- **UTF-8 bytes (`Uint8Array`) everywhere** — zero UTF-16 in the core; `Token.text` decodes lazily on demand.
-- **Every non-cyclic CFG** (direct & indirect left recursion, right recursion, ambiguity, partial-order precedence DAGs, indexed exclusions, `notFollowedBy`).
-
----
-
-## Highlights
-
-1. **Total Combinators (3-Valued Kleene `Nullability` Lattice):** Inspired by Danielsson (_Total Parser Combinators_, ICFP 2010) and Krishnaswami & Yallop (PLDI 2019), `Parser<T, Nullability>` catches `many(opt(x))`, `many(succeed(v))`, `opt(opt(x))`, and `sepBy(opt(x), opt(y))` at **`tsc` compile time**, while keeping recursive `g.ref()` ergonomic and validating global cycles via Tarjan SCC in `compile()`.
-2. **Symbolic Boolean Derivative Byte Lexer:** Compiles JS `u`/`s`-mode regexes, Unicode 17.0 `\p{...}` properties, and `rx.and` / `rx.not` / `rx.exclude` directly to a minimized UTF-8 byte DFA (`Uint16Array` tables), with a zero-allocation `repsFree` fast path, Reps (1998) $O(L)$ linear fallback, Schrödinger `overlap: true` contextual keywords, Roslyn/Swift trivia, and $O(\Delta)$ incremental `relex()`.
-3. **Generalized Disambiguation at $O(1)$ Runtime Cost:** Supports numeric precedence, **partial-order Precedence DAGs** (`incomparable: "reject" | "ambiguous"`), asymmetric corner bounds (`prec.asymmetric`), operator cliques, indexed `forbid` exclusions, and compile-time pure-CFG `g.notFollowedBy()` specialization (solving shallow & deep dangling-else while keeping `expected()` exact and Lark output 100% faithful).
-4. **Three-Tier Parsing Engine (Bit-for-Bit Equivalent):**
-   - **Tier 1 (`LL1_CLEAN` / `PRATT_CLEAN`):** Zero-GSS, zero-SPPF iterative `Int32Array` stack machine in batch mode + persistent **Zippy LL(1)** zipper in streaming mode. `certifyDeterministic()` returns a branded `DeterministicCompiled` erasing `Ambiguous` from the return type.
-   - **Tier 2 (Batch `FIRST`-Dispatched Arena GLL):** Lookahead-filtered GLL + Leo over flat `Int32Array` SoA arenas, generation-stamped scratchpads, zero-`HeapNumber` Smi `Int3Set` dedup, and inline-first-alt SPPF.
-   - **Tier 3 (Persistent Lockstep Streaming GLL):** Immutable `ParseState` values (`s.feed(a)` and `s.feed(b)` share structure without copying), cycle-safe reverse-propagated `expected()`, enclosing `ErrorContext[]`, bug-free two-phase Leo unfolding + spine-trie reconstruction, and opt-in **Lossless Red-Green CSTs** (`parseCst` / `parseRecoveringCst`, guaranteed `cst.toBytes() === input` byte-for-byte).
-5. **A\* + CPCT+ Error Recovery:** Compile-time Knuth shortest-derivation tables power **zero-search exact EOF completion** (closing 50+ unclosed delimiters in $O(k)$) and bucketed A\* + CPCT+ forward-ranking recovery (`(Insert=2, Delete=2, Replace=3, Shift=0)`, `avoidInsert`, `FOLLOW`/bracket sync fallback).
-6. **Certified OpenAI-Upstream Lark Serializer & 4-Tier `typecomb/hadal` Extraction:**
-   - `compiled.toLark(entry)` supports two explicit dialects — `"openai-lark"` (100% OpenAI-upstream `/v1/responses` `syntax: "lark"`, plain UTF-8 text) and `"hadal-lark"` (`syntax: "hadal-lark"`, self-contained binary `"HDT1"` format with zero custom HTTP headers) — emitting identical portable Lark grammar syntax with exact precedence/`notFollowedBy` expansion, normalized `CharClass` regex emission, and **3-theorem static lexical equivalence certification** (`& ~(...)` priority subtraction, DFA token-gluing detection + automatic universal-separator `WS+`, and rollback-hazard checking).
-   - `typecomb/hadal` provides four sound constrained-decoding extraction tiers:
-     - **Tier 0A (`decodeConstrainedText`):** $O(1)$ zero-parse branded `ConstrainedText` (for `"openai-lark"`).
-     - **Tier 0B (`decodeJsonTrusted`):** Zero-GLL, zero-lexer native V8 `JSON.parse` bypass via `json.*` schemas.
-     - **Tier 0C (`decodeFromTape` / `compiled.evalTape`):** Zero client lexing & zero client parsing for **arbitrary custom ASTs** via `"hadal-lark"`'s self-contained binary `"HDT1"` tape directly in `custom_tool_call.input` (48-byte header + events + embedded UTF-8 source bytes; zero custom HTTP headers).
-     - **Tier 1 (`decodeTrusted`):** Certified zero-SPPF ~10–50 µs fast-path decoder for hosted OpenAI `"openai-lark"` responses.
+- **0BSD licensed.** Zero runtime dependencies. Zero `eval` / `new Function`.
+- **One verified core, two native worlds:**
+  - **Idris 2 (`idris/typecomb.ipkg`):** 23 `base`-only modules (`--total -Werror`), compiling cleanly on **both upstream stock Idris 2 and `idris-llvm`**, with **zero** `unsafePerformIO`, `believe_me`, `assert_total`, `assert_smaller`, or `partial`.
+  - **TypeScript 7 (`src/`):** A ~4.3k-LOC thin typed DSL & `idris2ts` Wasm64 host (`src/wasm/Kernel.idr.wasm`, 0 Wasm imports, SHA-256 `IDRC` contract verified) plus a unified flat V8 `HDT1` tape evaluator — **zero duplicated lexer, compiler, parser, or Lark code in TypeScript**.
+- **Beats hand-written native Idris 2 parsers by 2.3×–3.5×:** `Typecomb.Compile.Bake` AOT-stages declarative grammars into unboxed, zero-allocation (`alloc_cell = 0`, `apply_clos = 0`, `idris_rt_big_ = 0`) direct-style Idris 2 with inline 8-byte SWAR lexing.
+- **Certified OpenAI & Hadal Lark emission:** Supports exactly `"openai-lark"` (OpenAI Responses API `syntax: "lark"`) and `"hadal-lark"` (self-contained 48-byte-header `"HDT1"` binary derivation tapes, zero custom HTTP headers).
 
 ---
 
-## Quick Start
+## Architecture
+
+```
+                ┌────────────────────────────────────────────────────┐
+                │   Single Verified Idris 2 Core (idris/src/)        │
+                │   23 modules • depends = base • --total -Werror    │
+                │                                                    │
+                │  Core.Syn / DetSyn    Lex.Rx / Dfa / Scan (SWAR)   │
+                │  Core.Prec (DAG)      Compile.Ir/Optimize/Split    │
+                │  Compile.Analyze      Compile.Bake (AOT Stager)    │
+                │  Engine.Det / Gll / Sppf                           │
+                │  Lark.Emit (SHA-256)  Hadal.Tape (HDT1 48B)        │
+                └──────────────┬─────────────────────┬───────────────┘
+                               │                     │
+             ┌─────────────────▼───────┐   ┌─────────▼─────────────────────┐
+             │  Native Idris 2 / LLVM  │   │  Freestanding Wasm64+SIMD128  │
+             │  • Upstream Idris 2     │   │  idris/wasm/.../Kernel.idr    │
+             │  • idris-llvm native    │   │  → src/wasm/Kernel.idr.wasm   │
+             │  • AOT Compile.Bake     │   │  (0 imports, IDRC v1 SHA-256) │
+             └─────────────────────────┘   └─────────┬─────────────────────┘
+                                                     │ TGS1 in / HDT1 out
+                                           ┌─────────▼─────────────────────┐
+                                           │  Thin TypeScript 7 Shell      │
+                                           │  • Typed DSL (3-val null)     │
+                                           │  • TGS1 wire encoder          │
+                                           │  • Unified V8 evalTape (HDT1) │
+                                           │  • typecomb/hadal client      │
+                                           └───────────────────────────────┘
+```
+
+### Core Innovations
+
+1. **Algebraic Total Core (`Core.Syn`, `Core.DetSyn`, `Core.Prec`):**
+   - Synthesizes Danielsson (_Total Parser Combinators_, ICFP 2010), Krishnaswami & Yallop (PLDI 2019), `flap` (PLDI 2023), and Willis/Wu/Pickering (_Staged Selective Parser Combinators_, ICFP 2020).
+   - Static 3-valued nullability lattice catches `many(opt(x))` / `opt(opt(x))` at compile time (`DetSyn` in Idris 2; phantom `Nullability` types in TypeScript); global null-cycles and unproductive rules fail closed via Tarjan SCC.
+   - `Core.Prec` enforces acyclic partial-order precedence DAGs (`AcyclicDag` private-constructor witness), `asymmetric` bounds, `incomparable: reject | ambiguous`, indexed `forbid` tags, and compile-time `notFollowedBy` state splitting.
+2. **Boolean-Derivative DFA & 8-Byte SWAR Scanner (`Lex.Rx`, `Lex.Dfa`, `Lex.Scan`):**
+   - Compiles UTF-8 regexes + Boolean algebra (`rx.and`, `rx.not`, `rx.exclude`) via Owens–Reppy–Turon derivatives and Hopcroft minimization into flat byte tables with SWAR self-loop detection (`SwarSpace`, `SwarRange`, `SwarRangeExcept`, `SwarIdent`, `SwarBitSet`) and 64-bit `ConstLiteral` matching.
+   - Pull-lexing (`scanNextToken`), flat SoA `TokenTape` batch lexing (**177.9 MB/s** native ARM64), multi-mode stateful lexing, and lazy Reps (1998) linear-time fallback.
+3. **AOT Unboxed Code Generator (`Compile.Bake`):**
+   - **Mode A (`ModeStaticTables`):** Pure `.rodata` `case` lookup tables (0 `AllocCaf`, Wasm64 `--library` safe) + native `Buffer` materializer.
+   - **Mode B (`ModeTier0AFused`, `flap` mode):** Pull-lexed direct-style LL(1) + Pratt + tail-recursive `FoldMany` with inline 8-byte SWAR loops, 0/1-space fast path, and unboxed void/accumulator states (`ActionRecognize`, `ActionHdt1`, `ActionCustom`).
+   - **Mode C (`ModeTier0BTape`, layout-language mode):** Direct first-order parser over flat SoA `TokenTape` with unboxed `indentCol : Int` register for indentation-sensitive layout blocks (designed to replace the Idris 2 compiler's own parser).
+4. **Bit-Exact Multi-Tier Runtime (`Engine.Det`, `Engine.Gll`, `Engine.Sppf`):**
+   - Deterministic flat-`Buffer` bytecode LL(1)+Pratt VM (`Tier0A_Fused` / `Tier0B_Direct`), dense-arena `FIRST`-guarded GLL+Leo (`Tier1_Gll`), and persistent streaming `ParseState` — verified to emit **byte-for-byte identical `"HDT1"` tapes**.
+5. **Certified Lark Emission & Zero-Parse `"HDT1"` (`Lark.Emit`, `Hadal.Tape`, `typecomb/hadal`):**
+   - Two dialects only: `"openai-lark"` and `"hadal-lark"`. Pure FIPS 180-4 SHA-256 grammar digest, 3-theorem lexical equivalence certification (`& ~(...)` priority subtraction, DFA token-gluing detection, rollback-hazard checking), and explicit-brace `{ ; }` layout projection.
+   - Four extraction tiers in `typecomb/hadal`: **Tier 0A** (`decodeConstrainedText`), **Tier 0B** (`decodeJsonTrusted` native V8 `JSON.parse`), **Tier 0C** (`decodeFromTape` zero-parse `"HDT1"` binary tape), and **Tier 1** (`decodeTrusted`).
+
+---
+
+## Benchmarks
+
+### Native ARM64 (`idris-llvm`, Apple Silicon) — 200,000-Line JSON + Expr Workload (10.07 MB)
+
+Head-to-head on the exact `idris-llvm` `bench/json-lines` 200k-line corpus (`json 100000 size 781578 sum 43502537 | expr 87500 sum 5806921847 | error 12500`):
+
+| Implementation                                   |         Median |           Best |       Throughput | vs `json-hand` | vs `json-linear` | Guarantees                                                 |
+| ------------------------------------------------ | -------------: | -------------: | ---------------: | -------------: | ---------------: | ---------------------------------------------------------- |
+| **Clang 24 `-O3` C** (hand-written)              |     `36.16 ms` |     `35.39 ms` |     `284.6 MB/s` |        `4.86×` |         `32.35×` | Manual C                                                   |
+| **Typecomb AOT Baked (`ActionRecognize`)**       | **`50.23 ms`** | **`49.65 ms`** | **`202.9 MB/s`** |    **`3.50×`** |     **`23.29×`** | `%default total`, `alloc_cell=0`, `apply_clos=0`           |
+| **Typecomb AOT Baked (`JsonBench`, full tally)** | **`77.28 ms`** | **`76.00 ms`** | **`132.5 MB/s`** |    **`2.27×`** |     **`15.14×`** | `%default total`, `--total -Werror`, zero-leak `--checked` |
+| `idris-llvm` `json-hand` (hand-written)          |    `175.65 ms` |    `166.69 ms` |      `60.4 MB/s` |        `1.00×` |          `6.66×` | `%default partial`                                         |
+| `idris-llvm` `json-linear` (combinators)         |  `1,169.68 ms` |  `1,157.01 ms` |       `8.7 MB/s` |        `0.15×` |          `1.00×` | Linear combinators                                         |
+
+### TypeScript + Freestanding Wasm64 Kernel (`pnpm bench`, Node 26, Apple Silicon)
+
+| Workload                                                                     |        Throughput |        Mean |
+| ---------------------------------------------------------------------------- | ----------------: | ----------: |
+| **Tier 0B:** `decodeJsonTrusted` (`json.*` native V8 bypass)                 | **381,825 ops/s** | `0.0026 ms` |
+| **Tier 0C:** Zero-parse `"HDT1"` V8 `evalTape` (JSON ~1 KB)                  |   **8,749 ops/s** |  `0.133 ms` |
+| **End-to-end:** TS → `Kernel.idr.wasm` Precedence Expr parse                 |   **1,053 ops/s** |  `0.954 ms` |
+| **End-to-end:** TS → `Kernel.idr.wasm` `lexTokens` (JSON ~1 KB)              |     **406 ops/s** |  `2.487 ms` |
+| **End-to-end:** TS → `Kernel.idr.wasm` `parseToHdt1 + evalTape` (JSON ~1 KB) |     **262 ops/s** |  `3.826 ms` |
+
+---
+
+## Quick Start (TypeScript 7 / Node 26)
 
 ```ts
 import { alt, branches, compile, grammar, prec, sepBy, seq, tokens } from "typecomb"
 import { decodeFromTape, toCustomTool } from "typecomb/hadal"
 
 const T = tokens({
-	Num: { pattern: /[0-9]+/u, display: "number", avoidInsert: true },
-	Ident: { pattern: /[a-z]+/u, display: "identifier", avoidInsert: true },
-	Plus: { pattern: /\+/u, display: "'+'" },
-	Minus: { pattern: /-/u, display: "'-'" },
-	Star: { pattern: /\*/u, display: "'*'" },
-	Caret: { pattern: /\^/u, display: "'^'" },
-	Bang: { pattern: /!/u, display: "'!'" },
-	LParen: { pattern: /\(/u, display: "'('" },
-	RParen: { pattern: /\)/u, display: "')'" },
-	Comma: { pattern: /,/u, display: "','" },
-	Space: { pattern: /\s+/u, skip: true }
+	Num: { pattern: /[0-9]+/u, display: "number" },
+	Ident: { pattern: /[a-z]+/u, display: "identifier" },
+	Plus: /\+/u,
+	Minus: /-/u,
+	Star: /\*/u,
+	LParen: /\(/u,
+	RParen: /\)/u,
+	Comma: /,/u,
+	Space: { pattern: /[ \t\r\n]+/u, skip: true }
 })
 
 type Ex =
 	| { readonly tag: "num"; readonly value: number }
 	| { readonly tag: "bin"; readonly op: string; readonly l: Ex; readonly r: Ex }
-	| { readonly tag: "neg"; readonly e: Ex }
-	| { readonly tag: "fact"; readonly e: Ex }
 	| { readonly tag: "call"; readonly f: string; readonly args: readonly Ex[] }
 
 const Calc = compile(
-	grammar(T).define<{ expr: Ex; args: readonly Ex[] }>(
-		(g) => ({
-			expr: branches(
-				prec.left(
-					1,
-					seq(g.ref("expr"), alt(g.tok("Plus"), g.tok("Minus")), g.ref("expr")).map(
-						([l, op, r]): Ex => ({ tag: "bin", op: op.text, l, r })
-					)
-				),
-				prec.left(
-					2,
-					seq(g.ref("expr"), g.tok("Star"), g.ref("expr")).map(
-						([l, , r]): Ex => ({ tag: "bin", op: "*", l, r })
-					)
-				),
-				prec.right(3, seq(g.tok("Minus"), g.ref("expr")).map(([, e]): Ex => ({ tag: "neg", e }))),
-				prec.right(
-					4,
-					seq(g.ref("expr"), g.tok("Caret"), g.ref("expr")).map(
-						([l, , r]): Ex => ({ tag: "bin", op: "^", l, r })
-					)
-				),
-				prec.left(5, seq(g.ref("expr"), g.tok("Bang")).map(([e]): Ex => ({ tag: "fact", e }))),
-				seq(g.tok("Ident"), g.tok("LParen"), g.ref("args"), g.tok("RParen")).map(
-					([f, , args]): Ex => ({ tag: "call", f: f.text, args })
-				),
-				seq(g.tok("LParen"), g.ref("expr"), g.tok("RParen")).map(([, e]) => e),
-				g.tok("Num").map((t): Ex => ({ tag: "num", value: Number(t.text) }))
+	grammar(T).define<{ expr: Ex; args: readonly Ex[] }>((g) => ({
+		expr: branches(
+			prec.left(
+				1,
+				seq(g.ref("expr"), alt(g.tok("Plus"), g.tok("Minus")), g.ref("expr")).map(
+					([l, op, r]): Ex => ({ tag: "bin", op: op.text, l, r })
+				)
 			),
-			args: sepBy(g.ref("expr"), g.tok("Comma"))
-		}),
-		{ labels: { expr: "expression" } }
-	)
+			prec.left(
+				2,
+				seq(g.ref("expr"), g.tok("Star"), g.ref("expr")).map(
+					([l, , r]): Ex => ({ tag: "bin", op: "*", l, r })
+				)
+			),
+			seq(g.tok("Ident"), g.tok("LParen"), g.ref("args"), g.tok("RParen")).map(
+				([f, , args]): Ex => ({ tag: "call", f: f.text, args })
+			),
+			seq(g.tok("LParen"), g.ref("expr"), g.tok("RParen")).map(([, e]) => e),
+			g.tok("Num").map((t): Ex => ({ tag: "num", value: Number(t.text) }))
+		),
+		args: sepBy(g.ref("expr"), g.tok("Comma"))
+	})),
+	"expr"
 )
 
-// 1. Certified deterministic Tier-1 PRATT_CLEAN parse (no Ambiguous case in the return union):
-const DetCalc = Calc.certifyDeterministic("expr")!
-const res = DetCalc.parse(new TextEncoder().encode("-2^2 + f(1, 2)!"))
+// 1. Parse locally through verified Idris 2 Wasm64 kernel -> HDT1 -> V8 evalTape:
+const res = Calc.parse(new TextEncoder().encode("1 + 2 * 3 + f(4, 5)"))
 
-// 2. Certified hadal-lark grammar + zero-parse binary HDT1 Derivation Tape extraction:
-const lark = Calc.toLark("expr", { dialect: "hadal-lark" })
+// 2. Emit certified hadal-lark grammar + zero-parse HDT1 extraction:
+const lark = Calc.toLark({ dialect: "hadal-lark" })
 if (lark._tag === "Ok") {
 	const tool = toCustomTool("calc", "Emit an arithmetic expression", lark.artifact)
-	// Send `tool` (`syntax: "hadal-lark"`, zero custom headers) to hadal POST /v1/responses, then:
+	// Send `tool` (`syntax: "hadal-lark"`, zero custom HTTP headers) to hadal POST /v1/responses, then:
 	// const decoded = decodeFromTape(Calc, lark.artifact, "calc", response)
 }
 ```
 
-### Zero-GLL JSON Schema Bypass (`json.*` + `typecomb/hadal`)
+### Zero-Parse JSON Schema Bypass (`json.*` + `typecomb/hadal`)
 
 ```ts
 import { json } from "typecomb"
@@ -128,31 +172,30 @@ const format = toJsonSchemaFormat("plan", PlanSchema)
 
 ---
 
-## Benchmarks (Node v26.14.0, Apple Silicon)
+## Quick Start (Idris 2)
 
-Measured via `pnpm bench`:
+`idris/typecomb.ipkg` depends **only on `base`** and builds cleanly under `--total -Werror` on both upstream Idris 2 (`0.8.0`) and `idris-llvm`:
 
-| Workload                           |                        Baseline |                                 Upgraded Tier |                             Speedup |
-| ---------------------------------- | ------------------------------: | --------------------------------------------: | ----------------------------------: |
-| **~300-tok Calc AST** (end-to-end) | Tier 3 Streaming GLL (`513 Hz`) |           **Tier 0C `evalTape` (`5,116 Hz`)** | **10.0×** (1.5× faster than Pratt!) |
-| **~900-tok Calc AST**              | Tier 3 Streaming GLL (`153 Hz`) |         **Tier 1 `PRATT_CLEAN` (`2,943 Hz`)** |         **19.2×** (12.7× vs Tier 2) |
-| **~15 KB JSON AST** (parse-only)   |  Tier 3 Streaming GLL (`88 Hz`) |           **Tier 1 `LL1_CLEAN` (`1,221 Hz`)** |          **13.8×** (4.7× vs Tier 2) |
-| **~15 KB JSON** (LLM constrained)  | Tier 1 `LL1_CLEAN` (`1,221 Hz`) | **Tier 0B `decodeJsonTrusted` (`20,830 Hz`)** |          **17.1×** (237× vs Tier 3) |
-| **200-op right-rec `^` chain**     |       Tier 2 Leo OFF (`104 Hz`) |                  **Tier 2 Leo ON (`863 Hz`)** |                            **8.3×** |
-| **100 KB Lexing**                  |           Reps memo (`51.6 Hz`) |                **`repsFree` DFA (`80.3 Hz`)** |                           **1.56×** |
-| **100 KB Local Edit Re-lex**       |        Full `lex()` (`74.6 Hz`) |        **Incremental `relex()` (`212.3 Hz`)** |                           **2.84×** |
+```bash
+# Upstream stock Idris 2 (--total -Werror, all 23 modules)
+(cd idris && idris2 --build typecomb.ipkg)
+
+# Full dual-Idris + freestanding Wasm64 + native tests + AOT JsonBench pipeline (requires idris-llvm)
+./scripts/build-idris.sh all        # or: upstream | pkg | wasm | test | bench
+```
+
+See [idris/examples/BakeJsonBench.idr](./idris/examples/BakeJsonBench.idr) and [idris/examples/JsonBench.idr](./idris/examples/JsonBench.idr) for a complete AOT-baked native parser example, and [idris/test/HadalParity.idr](./idris/test/HadalParity.idr) for multi-engine (`Det` == `GllBatch` == `GllStream`) `"HDT1"` + certified Lark usage.
 
 ---
 
 ## Development
 
-Requires **Node >= 26** and **pnpm 12+**.
+Requires **Node >= 26** and **pnpm 12+** (plus **Idris 2 0.8.0** / **`idris-llvm`** to rebuild `src/wasm/Kernel.idr.wasm` or run native Idris benchmarks).
 
 ```bash
 pnpm install
-pnpm check     # tsc --noEmit + oxlint + oxfmt --check + full vitest suite (incl. live hadal oracle)
-pnpm build     # emit dist/ ESM + .d.ts declarations for `typecomb` and `typecomb/hadal`
-pnpm bench     # run Vitest benchmark suite
+pnpm check                 # tsc --noEmit + oxlint + oxfmt --check + vitest run
+pnpm build                 # emit dist/ ESM + .d.ts + dist/wasm/Kernel.idr.wasm
+pnpm bench                 # run Vitest Wasm64 + HDT1 benchmark suite
+./scripts/build-idris.sh all
 ```
-
-Full implementation specification: [SPEC.md](./SPEC.md).

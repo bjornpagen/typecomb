@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest"
 import type { Token } from "../src/errors.ts"
 import { branches, grammar, prec } from "../src/grammar.ts"
 import { json, toJsonSchema } from "../src/json.ts"
-import type { ParseKind, SkipKind, TokenSet } from "../src/lex/types.ts"
 import {
 	alt,
 	between,
@@ -20,6 +19,7 @@ import {
 	succeed
 } from "../src/parser.ts"
 import type { DeterministicParseResult } from "../src/results.ts"
+import type { ParseKind, SkipKind, TokenSet } from "../src/tokens.ts"
 
 type Assert<T extends true> = T
 type IsEqual<A, B> =

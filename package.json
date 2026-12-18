@@ -1,7 +1,7 @@
 {
 	"name": "typecomb",
 	"version": "2.0.0",
-	"description": "Total, multi-tier typed parser combinators over a general context-free parsing engine, with symbolic Boolean derivative lexing, A*+CPCT+ recovery, lossless Red-Green CSTs, and certified Lark serialization for hadal / OpenAI grammar-constrained decoding.",
+	"description": "Total, multi-tier typed parser combinators powered by a verified Idris 2 Wasm64+SIMD kernel with symbolic Boolean derivative lexing, certified Lark emission, and zero-parse HDT1 derivation tapes.",
 	"license": "0BSD",
 	"files": [
 		"dist",
@@ -22,7 +22,7 @@
 	},
 	"scripts": {
 		"prepare": "pnpm build",
-		"build": "tsc -p tsconfig.build.json",
+		"build": "rm -rf dist && tsc -p tsconfig.build.json && node -e \"const fs=require('node:fs');fs.mkdirSync('dist/wasm',{recursive:true});fs.copyFileSync('src/wasm/Kernel.idr.wasm','dist/wasm/Kernel.idr.wasm')\"",
 		"typecheck": "tsc -p tsconfig.json --noEmit",
 		"lint": "oxlint --config oxlint.config.ts src test scripts bench",
 		"format": "oxfmt --check .",

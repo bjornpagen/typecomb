@@ -1,0 +1,36 @@
+-- SPDX-License-Identifier: 0BSD
+-- Copyright (c) 2026 Bjorn Pagen
+package typecomb
+version = 2.0.0
+authors = "Bjorn Pagen"
+license = "0BSD"
+brief = "Total, multi-tier typed parser combinators with intrinsic LL(1), partial-order precedence DAGs, SWAR lexing, certified Lark emission, HDT1 tapes, and AOT unboxed staging"
+
+sourcedir = "src"
+builddir = "build"
+depends = base
+opts = "--total -Werror"
+
+modules = Typecomb,
+          Typecomb.Core.Finite,
+          Typecomb.Core.BitMask,
+          Typecomb.Core.Cursor,
+          Typecomb.Core.Prec,
+          Typecomb.Core.Error,
+          Typecomb.Core.Syn,
+          Typecomb.Core.DetSyn,
+          Typecomb.Compile.Graph,
+          Typecomb.Compile.Ir,
+          Typecomb.Compile.Optimize,
+          Typecomb.Compile.Split,
+          Typecomb.Compile.Analyze,
+          Typecomb.Compile.Bake,
+          Typecomb.Lex.Rx,
+          Typecomb.Lex.Dfa,
+          Typecomb.Lex.Scan,
+          Typecomb.Engine.Sppf,
+          Typecomb.Engine.Det,
+          Typecomb.Engine.Gll,
+          Typecomb.Hadal.Tape,
+          Typecomb.Lark.RegexEmit,
+          Typecomb.Lark.Emit
