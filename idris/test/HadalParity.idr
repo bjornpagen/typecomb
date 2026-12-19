@@ -279,9 +279,27 @@ checkJsonParity = do
   Right vg <- pure (compileCoreGrammar jsonCore dfa.coAccept)
     | Left _ => assertTrue "JSON compileCoreGrammar" False
   o0 <- assertTrue "JSON Tier0A_Fused deterministic" (verifiedTier vg == Tier0A_Fused && verifiedIsDet vg)
-  let larkOpts = MkLarkOptions HadalLark False Nothing jsonTokName (\r => "jrule_" ++ show r)
+  o0a <- assertTrue "JSON checkAmbiguity -> AmbiguityProvenDet"
+           (checkAmbiguity vg 16 200 == AmbiguityProvenDet)
+  let larkOpts = MkLarkOptions HadalLark False Nothing jsonTokName (\r => "jrule_" ++ show r) GluingStrict Nothing
   Right cert <- pure (emitLarkFin larkOpts vg dfa jsonRx)
     | Left _ => assertTrue "JSON emitLarkFin" False
+  let jStats = larkStats cert
+  o0b <- assertTrue "JSON larkStats exact bytes/rules/terminals"
+           (jStats.bytes == length (encodeStringUtf8 (larkGrammarText cert)) &&
+            jStats.rules == length (larkTapeMap cert).ruleIdOfName &&
+            jStats.terminals == length (larkTapeMap cert).tokIdOfName &&
+            jStats.bytes > 0 && jStats.rules > 0 && jStats.terminals > 0)
+  let jTooSmallOpts = MkLarkOptions HadalLark False Nothing jsonTokName (\r => "jrule_" ++ show r) GluingStrict (Just 10)
+  let jTooSmall = emitLarkFin jTooSmallOpts vg dfa jsonRx
+  o0c <- assertTrue "JSON maxBytes=10 fails closed with GrammarTooLarge"
+           (case jTooSmall of
+              Left [GrammarTooLarge actual 10] => actual == jStats.bytes && actual > 10
+              _ => False)
+  let jExactLimitOpts = MkLarkOptions HadalLark False Nothing jsonTokName (\r => "jrule_" ++ show r) GluingStrict (Just jStats.bytes)
+  let jExactLimit = emitLarkFin jExactLimitOpts vg dfa jsonRx
+  o0d <- assertTrue "JSON maxBytes==actual succeeds"
+           (case jExactLimit of Right _ => True; Left _ => False)
   let sha = larkGrammarHash cert
   Just fastDfa <- buildFastDfa dfa
     | Nothing => assertTrue "JSON buildFastDfa" False
@@ -313,7 +331,7 @@ checkJsonParity = do
   Right evs <- decodeEvents vt
     | Left err => assertTrue ("JSON decodeEvents: " ++ show err) False
   o4 <- assertTrue "JSON non-empty event stream" (length evs > 20)
-  pure (allOk [o0, o1, o2, o3, o4])
+  pure (allOk [o0, o0a, o0b, o0c, o0d, o1, o2, o3, o4])
 
 ------------------------------------------------------------------------------
 -- 3. Fail-Closed Hadal.Tape Corruption & Ambiguity & Lexical-Merge Tests
@@ -395,7 +413,55 @@ checkFailClosedAndLark goodSha goodBuf goodLen = do
   o8 <- assertTrue "Ambiguous S=SS|a rejected in encodeSppfHdt1"
           (case ambEnc of Left _ => True; Right _ => False)
 
-  -- Lexical merge conflict without skip separator must fail closed in `emitLarkFin`
+  -- Static pure `checkAmbiguity` on ambiguous `S = S S | a` must find `[a, a, a]` (count=2)
+  let ambRep = checkAmbiguity ambVg 16 500
+  o8a <- assertTrue "checkAmbiguity finds S=SS|a witness [a,a,a] with count=2"
+           (ambRep == AmbiguityFound [MkTokId FZ, MkTokId FZ, MkTokId FZ] 2)
+
+  -- Deeply buried ambiguity: S -> a a a a a Y | a a a a a Z, Y -> b, Z -> b (min witness len = 6)
+  let deepRole : Fin 2 -> TokRole = \_ => Parse
+  let deepRx : Fin 2 -> Rx = \i => case i of FZ => lit "a"; FS FZ => lit "b"
+  Right deepDfa <- pure (compileLexer {tok = Fin 2} {rule = Nat} {role = deepRole} (lexSpec [FZ, FS FZ] deepRx))
+    | Left _ => assertTrue "Deep ambig dfa" False
+  let ta : SynAst 2 3 = AstTok (MkTokId FZ)
+  let tb : SynAst 2 3 = AstTok (MkTokId (FS FZ))
+  let a5 : SynAst 2 3 = AstSeq ta (AstSeq ta (AstSeq ta (AstSeq ta ta)))
+  let rY : SynAst 2 3 = AstRef (MkRuleId (FS FZ)) 0
+  let rZ : SynAst 2 3 = AstRef (MkRuleId (FS (FS FZ))) 0
+  let deepCore : CoreGrammar 2 =
+        mkCoreGrammar 3 (MkRuleId FZ)
+          [ CorePlain (AstAlt (AstSeq a5 rY) (AstSeq a5 rZ))
+          , CorePlain tb
+          , CorePlain tb
+          ]
+          deepRole
+  Right deepVg <- pure (compileCoreGrammar deepCore deepDfa.coAccept)
+    | Left _ => assertTrue "Deep ambig grammar" False
+  let deepShort = checkAmbiguity deepVg 4 200
+  o8b <- assertTrue "checkAmbiguity reports AmbiguityUnproven when witness exceeds maxWitnessLength"
+           (deepShort == AmbiguityUnproven 4 200)
+  let deepLong = checkAmbiguity deepVg 8 200
+  o8c <- assertTrue "checkAmbiguity finds buried witness when maxWitnessLength=8"
+           (deepLong == AmbiguityFound
+              [MkTokId FZ, MkTokId FZ, MkTokId FZ, MkTokId FZ, MkTokId FZ, MkTokId (FS FZ)] 2)
+
+  -- Unambiguous non-LL(1) Tier1_Gll grammar (S = a b | a c): zero false positives -> AmbiguityUnproven
+  let prefRole : Fin 3 -> TokRole = \_ => Parse
+  let prefRx : Fin 3 -> Rx = \i => case i of FZ => lit "a"; FS FZ => lit "b"; FS (FS FZ) => lit "c"
+  Right prefDfa <- pure (compileLexer {tok = Fin 3} {rule = Nat} {role = prefRole} (lexSpec [FZ, FS FZ, FS (FS FZ)] prefRx))
+    | Left _ => assertTrue "Pref non-LL1 dfa" False
+  let prefCore : CoreGrammar 3 =
+        mkCoreGrammar 1 (MkRuleId FZ)
+          [CorePlain (AstAlt (AstSeq (AstTok (MkTokId FZ)) (AstTok (MkTokId (FS FZ))))
+                             (AstSeq (AstTok (MkTokId FZ)) (AstTok (MkTokId (FS (FS FZ))))))]
+          prefRole
+  Right prefVg <- pure (compileCoreGrammar prefCore prefDfa.coAccept)
+    | Left _ => assertTrue "Pref non-LL1 grammar" False
+  o8d <- assertTrue "Unambiguous non-LL(1) S=ab|ac reports AmbiguityUnproven (zero false positives)"
+           (not (verifiedIsDet prefVg) && checkAmbiguity prefVg 8 100 == AmbiguityUnproven 8 100)
+
+  -- Lexical merge conflict without skip separator must fail closed in `GluingStrict`
+  -- and succeed honestly (`lexEquiv=False`, `tapeBijection=False`, `certifiedExact=False`) in `GluingAllowUnsafe`
   let idRx : Fin 1 -> Rx = \_ => mkSeq (byteRange 97 122) (mkStar (byteRange 97 122))
   Right idDfa <- pure (compileLexer {tok = Fin 1} {rule = Nat} {role = \_ => Parse} (lexSpec [FZ] idRx))
     | Left _ => assertTrue "ID merge dfa" False
@@ -406,10 +472,52 @@ checkFailClosedAndLark goodSha goodBuf goodLen = do
   Right idVg <- pure (compileCoreGrammar idCore idDfa.coAccept)
     | Left _ => assertTrue "ID merge grammar" False
   let idLark = emitLarkFin (defaultLarkOptions HadalLark) idVg idDfa idRx
-  o9 <- assertTrue "Adjacent ID without skip fails closed with LexicalMergeConflict"
+  o9 <- assertTrue "Adjacent ID without skip fails closed with LexicalMergeConflict in GluingStrict"
           (case idLark of Left (LexicalMergeConflict _ _ :: _) => True; _ => False)
+  let idUnsafeOpts = MkLarkOptions OpenAiLark True Nothing (\_ => "ID") (\_ => "pair") GluingAllowUnsafe Nothing
+  let idUnsafeRes = emitLarkFin idUnsafeOpts idVg idDfa idRx
+  o10 <- assertTrue "Adjacent ID succeeds in GluingAllowUnsafe with honest uncertified guarantees"
+           (case idUnsafeRes of
+              Right c =>
+                let g = larkGuarantees c
+                    st = larkStats c
+                in not g.lexEquiv && g.syntaxEquiv && not g.tapeBijection && not (certifiedExact g) &&
+                   st.bytes == length (encodeStringUtf8 (larkGrammarText c)) &&
+                   st.rules == 2 && st.terminals == 1
+              Left _ => False)
 
-  pure (allOk [o1, o2, o3, o4, o5, o6, o7, o8, o9])
+  -- Adjacent ID WITH skip separator: GluingStrict uses ws/sp + certifiedExact=True;
+  -- GluingAllowUnsafe uses %ignore + certifiedExact=False and is strictly smaller!
+  let idWsRole : Fin 2 -> TokRole = \i => case i of FZ => Parse; FS FZ => Skip
+  let idWsRx : Fin 2 -> Rx = \i => case i of
+        FZ    => mkSeq (byteRange 97 122) (mkStar (byteRange 97 122))
+        FS FZ => mkSeq (byte 32) (mkStar (byte 32))
+  Right idWsDfa <- pure (compileLexer {tok = Fin 2} {rule = Nat} {role = idWsRole} (lexSpec [FZ, FS FZ] idWsRx))
+    | Left _ => assertTrue "ID+WS dfa" False
+  let idWsCore : CoreGrammar 2 =
+        mkCoreGrammar 1 (MkRuleId FZ)
+          [CorePlain (AstSeq (AstTok (MkTokId FZ)) (AstTok (MkTokId FZ)))]
+          idWsRole
+  Right idWsVg <- pure (compileCoreGrammar idWsCore idWsDfa.coAccept)
+    | Left _ => assertTrue "ID+WS grammar" False
+  let idWsName : Fin 2 -> String = \i => case i of FZ => "ID"; FS FZ => "WS"
+  let strictOpts : LarkOptions 2 = MkLarkOptions OpenAiLark True Nothing idWsName (\_ => "pair") GluingStrict Nothing
+  let unsafeOpts : LarkOptions 2 = MkLarkOptions OpenAiLark True Nothing idWsName (\_ => "pair") GluingAllowUnsafe Nothing
+  Right strictCert <- pure (emitLarkFin strictOpts idWsVg idWsDfa idWsRx)
+    | Left _ => assertTrue "ID+WS strict emit" False
+  Right unsafeCert <- pure (emitLarkFin unsafeOpts idWsVg idWsDfa idWsRx)
+    | Left _ => assertTrue "ID+WS unsafe emit" False
+  let sg = larkGuarantees strictCert
+  let ug = larkGuarantees unsafeCert
+  o11 <- assertTrue "ID+WS GluingStrict certifiedExact vs GluingAllowUnsafe compact %ignore"
+           (sg.lexEquiv && sg.syntaxEquiv && sg.tapeBijection && certifiedExact sg &&
+            not ug.lexEquiv && ug.syntaxEquiv && not ug.tapeBijection && not (certifiedExact ug) &&
+            (larkStats unsafeCert).bytes < (larkStats strictCert).bytes &&
+            GluingStrict /= GluingAllowUnsafe &&
+            fromFin {t = GluingStrategy} (toFin GluingStrict) == GluingStrict &&
+            fromFin {t = GluingStrategy} (toFin GluingAllowUnsafe) == GluingAllowUnsafe)
+
+  pure (allOk [o1, o2, o3, o4, o5, o6, o7, o8, o8a, o8b, o8c, o8d, o9, o10, o11])
 
 ------------------------------------------------------------------------------
 -- Entry Point
@@ -431,17 +539,18 @@ main = do
   Right exprVg <- pure (compileCoreGrammar exprCore exprDfa.coAccept)
     | Left _ => do putStrLn "FAIL: expr compileCoreGrammar"; exitFailure
   e0 <- assertTrue "Expr Tier0B_Direct deterministic"
-          (verifiedTier exprVg == Tier0B_Direct && verifiedIsDet exprVg)
+          (verifiedTier exprVg == Tier0B_Direct && verifiedIsDet exprVg &&
+           checkAmbiguity exprVg 16 200 == AmbiguityProvenDet)
 
-  let oaOpts = MkLarkOptions OpenAiLark False Nothing exprTokName (\_ => "expr")
-  let hdOpts = MkLarkOptions HadalLark  False Nothing exprTokName (\_ => "expr")
+  let oaOpts = MkLarkOptions OpenAiLark False Nothing exprTokName (\_ => "expr") GluingStrict Nothing
+  let hdOpts = MkLarkOptions HadalLark  False Nothing exprTokName (\_ => "expr") GluingStrict Nothing
   Right oaCert <- pure (emitLarkFin oaOpts exprVg exprDfa exprRx)
     | Left _ => do putStrLn "FAIL: expr emitLarkFin OpenAI"; exitFailure
   Right hdCert <- pure (emitLarkFin hdOpts exprVg exprDfa exprRx)
     | Left _ => do putStrLn "FAIL: expr emitLarkFin Hadal"; exitFailure
   let g = larkGuarantees hdCert
   e1 <- assertTrue "Expr Lark guarantees"
-          (g.lexEquiv && g.syntaxEquiv && g.tapeBijection &&
+          (g.lexEquiv && g.syntaxEquiv && g.tapeBijection && certifiedExact g &&
            larkGrammarHash oaCert == larkGrammarHash hdCert)
 
   Just fastExpr <- buildFastDfa exprDfa

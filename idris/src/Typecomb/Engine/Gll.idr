@@ -25,6 +25,7 @@ import Data.Fin
 import Data.IOArray.Prims
 import Data.List
 import Data.Maybe
+import Data.Nat
 import Data.SnocList
 import Data.Vect
 import Typecomb.Compile.Analyze
@@ -1619,3 +1620,654 @@ runGllBatch : {nTok : Nat} -> HasIO io =>
               VerifiedGrammar nTok -> TokenTape ->
               io (Either (ParseError (TokId nTok)) SppfForest)
 runGllBatch vg tape = runGllBatchWithTable (buildGllTable vg) tape
+
+------------------------------------------------------------------------------
+-- Pure Total Bounded Static Ambiguity Checker (AmbiDexter/SinBAD Style)
+-- 100% Pure (ZERO IO/HasIO/Buffer/AllocCaf), %default total, Zero False Positives
+------------------------------------------------------------------------------
+
+||| Closed static ambiguity verification report for a `VerifiedGrammar nTok`.
+public export
+data AmbiguityReport : (nTok : Nat) -> Type where
+  AmbiguityProvenDet : AmbiguityReport nTok
+  AmbiguityFound     : (witness : List (TokId nTok)) -> (witnessCount : Nat) -> AmbiguityReport nTok
+  AmbiguityUnproven  : (maxWitnessLength : Nat) -> (maxSearchSteps : Nat) -> AmbiguityReport nTok
+
+public export
+Eq (AmbiguityReport nTok) where
+  AmbiguityProvenDet == other = case other of
+    AmbiguityProvenDet    => True
+    AmbiguityFound _ _    => False
+    AmbiguityUnproven _ _ => False
+  AmbiguityFound w1 c1 == other = case other of
+    AmbiguityFound w2 c2  => w1 == w2 && c1 == c2
+    AmbiguityProvenDet    => False
+    AmbiguityUnproven _ _ => False
+  AmbiguityUnproven l1 s1 == other = case other of
+    AmbiguityUnproven l2 s2 => l1 == l2 && s1 == s2
+    AmbiguityProvenDet      => False
+    AmbiguityFound _ _      => False
+
+public export
+Show (AmbiguityReport nTok) where
+  show AmbiguityProvenDet = "AmbiguityProvenDet"
+  show (AmbiguityFound w c) =
+    "AmbiguityFound(len=" ++ show (length w) ++ ", count=" ++ show c ++ ")"
+  show (AmbiguityUnproven maxLen maxSteps) =
+    "AmbiguityUnproven(maxWitnessLength=" ++ show maxLen ++ ", maxSearchSteps=" ++ show maxSteps ++ ")"
+
+satAddSppf : Nat -> Nat -> Nat
+satAddSppf a b =
+  let s = a + b
+  in if s > 1000000 then 1000000 else s
+
+satMulSppf : Nat -> Nat -> Nat
+satMulSppf a b =
+  if a == 0 || b == 0 then 0
+  else if a >= 1000000 || b >= 1000000 then 1000000
+  else
+    let p = a * b
+    in if p > 1000000 then 1000000 else p
+
+unwindLeoMapPure : IntMap LeoStep -> Int -> List LeoStep
+unwindLeoMapPure leoMap startId =
+  case whileBinaryPure 20 (startId, the (List LeoStep) []) step of
+    Left out     => out
+    Right (_, a) => a
+  where
+    step : (Int, List LeoStep) -> Either (List LeoStep) (Int, List LeoStep)
+    step (curId, acc) =
+      if curId < 0 then Left acc
+      else case imLookup curId leoMap of
+             Nothing => Left acc
+             Just st => Right (st.parentStep, st :: acc)
+
+data SppfCountTask : Type where
+  CTVisit   : Int -> SppfCountTask
+  CTCompute : Int -> SppfCountTask
+
+pushFamChildren : List PackedFamily -> List SppfCountTask -> List SppfCountTask
+pushFamChildren [] stk = stk
+pushFamChildren (f :: fs) stk =
+  let s1 = if f.rightChild >= 0 then CTVisit f.rightChild :: stk else stk
+      s2 = if f.leftChild  >= 0 then CTVisit f.leftChild  :: s1  else s1
+  in pushFamChildren fs s2
+
+pushLeoStepChildren : List LeoStep -> List SppfCountTask -> List SppfCountTask
+pushLeoStepChildren [] stk = stk
+pushLeoStepChildren (st :: rest) stk =
+  let s1 = if st.leftChild >= 0 then CTVisit st.leftChild :: stk else stk
+  in pushLeoStepChildren rest s1
+
+pushLeoFamChildren : IntMap LeoStep -> List LeoFamily -> List SppfCountTask -> List SppfCountTask
+pushLeoFamChildren _ [] stk = stk
+pushLeoFamChildren leoMap (lf :: lfs) stk =
+  let s1 = if lf.tailNodeId >= 0 then CTVisit lf.tailNodeId :: stk else stk
+      s2 = pushLeoStepChildren (unwindLeoMapPure leoMap lf.innerStepId) s1
+  in pushLeoFamChildren leoMap lfs s2
+
+countPureSppf : IntMap SppfNode -> IntMap LeoStep -> SppfNodeId -> Nat
+countPureSppf sppfMap leoMap rootId =
+  if rootId < 0 then 0
+  else
+    let finalMemo =
+          case whileBinaryPure 24 ([CTVisit rootId], the (IntMap Bool) IMEmpty, the (IntMap Nat) IMEmpty) step of
+            Left m         => m
+            Right (_, _, m) => m
+    in fromMaybe 0 (imLookup rootId finalMemo)
+  where
+    childCnt : IntMap Bool -> IntMap Nat -> SppfNodeId -> Nat
+    childCnt vis memo cid =
+      if cid < 0 then 1
+      else case imLookup cid memo of
+             Just n  => n
+             Nothing => if isJust (imLookup cid vis) then 2 else 1
+
+    step : (List SppfCountTask, IntMap Bool, IntMap Nat) ->
+           Either (IntMap Nat) (List SppfCountTask, IntMap Bool, IntMap Nat)
+    step ([], _, memo) = Left memo
+    step (CTVisit nid :: stk, vis, memo) =
+      if nid < 0 || isJust (imLookup nid memo) || isJust (imLookup nid vis)
+        then Right (stk, vis, memo)
+        else case imLookup nid sppfMap of
+               Nothing => Right (stk, vis, imInsert nid 1 memo)
+               Just nd =>
+                 let vis1 = imInsert nid True vis
+                 in case nd.kind of
+                      SppfLeaf _ _ _ _ => Right (stk, vis1, imInsert nid 1 memo)
+                      SppfEps _ _      => Right (stk, vis1, imInsert nid 1 memo)
+                      SppfInter _ _ _ _ _ =>
+                        let stk1 = pushFamChildren nd.families (CTCompute nid :: stk)
+                        in Right (stk1, vis1, memo)
+                      SppfNonterm _ _ _ _ =>
+                        let stk0 = CTCompute nid :: stk
+                            stk1 = pushLeoFamChildren leoMap nd.leoFamilies stk0
+                            stk2 = pushFamChildren nd.families stk1
+                        in Right (stk2, vis1, memo)
+    step (CTCompute nid :: stk, vis, memo) =
+      if isJust (imLookup nid memo)
+        then Right (stk, vis, memo)
+        else case imLookup nid sppfMap of
+               Nothing => Right (stk, vis, imInsert nid 1 memo)
+               Just nd =>
+                 let famSum =
+                       foldl (\acc, f =>
+                                satAddSppf acc (satMulSppf (childCnt vis memo f.leftChild)
+                                                           (childCnt vis memo f.rightChild)))
+                             0 nd.families
+                     leoSum =
+                       foldl (\acc, lf =>
+                                let steps = unwindLeoMapPure leoMap lf.innerStepId
+                                    chainP = foldl (\p, st => satMulSppf p (childCnt vis memo st.leftChild)) 1 steps
+                                in satAddSppf acc (satMulSppf chainP (childCnt vis memo lf.tailNodeId)))
+                             0 nd.leoFamilies
+                     tot = satAddSppf famSum leoSum
+                 in Right (stk, vis, imInsert nid tot memo)
+
+feedTokensPure : {nTok : Nat} -> ParseState nTok -> Int -> List (TokId nTok) -> ParseState nTok
+feedTokensPure st _ [] = st
+feedTokensPure st pos (tk :: rest) =
+  if not st.psAlive
+    then st
+    else feedTokensPure (feedStreamAux st tk 0 pos (pos + 1)) (pos + 1) rest
+
+||| 100% pure ambiguity oracle: parses `toks` through the pure streaming GLL
+||| engine and returns `Just count` (where `count > 1`) iff `toks` admits more
+||| than one distinct parse tree in `tbl`, or `Nothing` if rejected or unique.
+export
+checkTokensAmbiguous : {nTok : Nat} -> GllTable nTok -> List (TokId nTok) -> Maybe Nat
+checkTokensAmbiguous tbl toks =
+  let stFinal = feedTokensPure (initStreamWithTable tbl) 0 toks
+  in if not stFinal.psAlive
+       then Nothing
+       else case stFinal.psAccept of
+              Nothing     => Nothing
+              Just rootId =>
+                let cnt = countPureSppf stFinal.psSppfMap stFinal.psLeoMap rootId
+                in if cnt > 1 then Just cnt else Nothing
+
+-- Sentential-form symbols & pure hash helpers for ambiguity witness search
+
+data SentSym : (nTok : Nat) -> Type where
+  SSymTok : TokId nTok -> SentSym nTok
+  SSymRef : Int -> SentSym nTok
+
+Eq (SentSym nTok) where
+  SSymTok a == other = case other of
+    SSymTok b => a == b
+    SSymRef _ => False
+  SSymRef a == other = case other of
+    SSymRef b => a == b
+    SSymTok _ => False
+
+ambHashStep : Int -> Int -> Int
+ambHashStep h x = prim__and_Int (prim__xor_Int (h * 16777619) x) 0x7fffffff
+
+hashSentForm : List (SentSym nTok) -> Int
+hashSentForm xs = go 216613626 xs
+  where
+    go : Int -> List (SentSym nTok) -> Int
+    go h [] = h
+    go h (SSymTok t :: rs) = go (ambHashStep (ambHashStep h 1) (intOf t)) rs
+    go h (SSymRef s :: rs) = go (ambHashStep (ambHashStep h 2) s) rs
+
+hashTokWord : List (TokId nTok) -> Int
+hashTokWord xs = go 5381 xs
+  where
+    go : Int -> List (TokId nTok) -> Int
+    go h [] = h
+    go h (t :: rs) = go (ambHashStep h (intOf t)) rs
+
+listElemEq : Eq a => a -> List a -> Bool
+listElemEq _ [] = False
+listElemEq x (y :: ys) = if x == y then True else listElemEq x ys
+
+xorshift32Step : Bits32 -> Bits32
+xorshift32Step s0 =
+  let s  = if s0 == 0 then 0x517cc1b7 else s0
+      x1 = prim__xor_Bits32 s  (prim__shl_Bits32 s 13)
+      x2 = prim__xor_Bits32 x1 (prim__shr_Bits32 x1 17)
+  in prim__xor_Bits32 x2 (prim__shl_Bits32 x2 5)
+
+rngBound : Bits32 -> Nat -> (Nat, Bits32)
+rngBound rng Z = (0, rng)
+rngBound rng (S Z) = (0, rng)
+rngBound rng bound@(S _) =
+  let rng1 = xorshift32Step rng
+      idx  = modNatNZ (cast rng1) bound ItIsSucc
+  in (idx, rng1)
+
+listNth : Nat -> List a -> Maybe a
+listNth _ [] = Nothing
+listNth Z (x :: _) = Just x
+listNth (S k) (_ :: xs) = listNth k xs
+
+imFindMinPred : (a -> Bool) -> IntMap a -> Maybe (Int, a)
+imFindMinPred _ IMEmpty = Nothing
+imFindMinPred p (IMNode _ k v l r) =
+  case imFindMinPred p l of
+    Just hit => Just hit
+    Nothing  => if p v then Just (k, v) else imFindMinPred p r
+
+-- FIFO bucket operations maintaining invariant: `isNil front` iff bucket empty.
+bucketPush : a -> (List a, SnocList a) -> (List a, SnocList a)
+bucketPush x ([], back) = ([x], back)
+bucketPush x (front@(_ :: _), back) = (front, back :< x)
+
+bucketPop : (List a, SnocList a) -> Maybe (a, (List a, SnocList a))
+bucketPop ([], _) = Nothing
+bucketPop ([x], back) = Just (x, (back <>> [], [<]))
+bucketPop (x :: xs@(_ :: _), back) = Just (x, (xs, back))
+
+flatRhsToSent : List (FlatSym nTok nSt) -> SnocList (SentSym nTok) -> List (SentSym nTok)
+flatRhsToSent [] acc = acc <>> []
+flatRhsToSent (SymTok t :: rs) acc     = flatRhsToSent rs (acc :< SSymTok t)
+flatRhsToSent (SymCall s :: rs) acc    = flatRhsToSent rs (acc :< SSymRef (intOf s))
+flatRhsToSent (SymGuard _ _ :: rs) acc = flatRhsToSent rs acc
+flatRhsToSent (SymControl _ :: rs) acc = flatRhsToSent rs acc
+
+record ShortestEntry (nTok : Nat) where
+  constructor MkShortestEntry
+  seLen       : Nat
+  seBranchIdx : Nat
+  seRhs       : List (SentSym nTok)
+  seWord      : List (TokId nTok)
+
+evalBranchShortest : {nTok, nSt : Nat} ->
+                     Nat ->
+                     Vect nSt (Maybe (ShortestEntry nTok)) ->
+                     List (FlatSym nTok nSt) ->
+                     Nat ->
+                     SnocList (TokId nTok) ->
+                     Maybe (Nat, List (TokId nTok))
+evalBranchShortest _ _ [] len acc = Just (len, acc <>> [])
+evalBranchShortest maxLen cur (sym :: rest) len acc =
+  case sym of
+    SymGuard _ _ => evalBranchShortest maxLen cur rest len acc
+    SymControl _ => evalBranchShortest maxLen cur rest len acc
+    SymTok t =>
+      let len1 = S len
+      in if len1 > maxLen then Nothing
+         else evalBranchShortest maxLen cur rest len1 (acc :< t)
+    SymCall s =>
+      case index (finOf s) cur of
+        Nothing => Nothing
+        Just se =>
+          let len1 = len + se.seLen
+          in if len1 > maxLen then Nothing
+             else evalBranchShortest maxLen cur rest len1 (foldl (:<) acc se.seWord)
+
+computeShortestVect : {nTok : Nat} -> (g : FlatGrammar nTok) -> (maxLen : Nat) ->
+                      Vect g.nStates (Maybe (ShortestEntry nTok))
+computeShortestVect g maxLen =
+  loop (S g.nStates) (replicate g.nStates Nothing)
+  where
+    relaxBranches : Vect g.nStates (Maybe (ShortestEntry nTok)) ->
+                    List (FlatBranch nTok g.nStates) ->
+                    Maybe (ShortestEntry nTok) ->
+                    (Bool, Maybe (ShortestEntry nTok))
+    relaxBranches _ [] best = (False, best)
+    relaxBranches cur (br :: brs) best =
+      let (changed1, best1) =
+            case evalBranchShortest maxLen cur br.rhs 0 [<] of
+              Nothing => (False, best)
+              Just (wLen, word) =>
+                let better = case best of
+                               Nothing  => True
+                               Just old => wLen < old.seLen
+                in if better
+                     then (True, Just (MkShortestEntry wLen br.branchIdx (flatRhsToSent br.rhs [<]) word))
+                     else (False, best)
+          (changed2, best2) = relaxBranches cur brs best1
+      in (changed1 || changed2, best2)
+
+    relaxAll : Vect g.nStates (Maybe (ShortestEntry nTok)) ->
+               List (Fin g.nStates) ->
+               Vect g.nStates (Maybe (ShortestEntry nTok)) ->
+               Bool ->
+               (Bool, Vect g.nStates (Maybe (ShortestEntry nTok)))
+    relaxAll _ [] nextV ch = (ch, nextV)
+    relaxAll cur (s :: ss) nextV ch =
+      let st = index s g.states
+          (c1, b1) = relaxBranches cur st.branches (index s nextV)
+      in relaxAll cur ss (if c1 then replaceAt s b1 nextV else nextV) (ch || c1)
+
+    loop : Nat -> Vect g.nStates (Maybe (ShortestEntry nTok)) ->
+           Vect g.nStates (Maybe (ShortestEntry nTok))
+    loop Z cur = cur
+    loop (S fuel) cur =
+      let (changed, nextV) = relaxAll cur (allFinsList g.nStates) cur False
+      in if changed then loop fuel nextV else cur
+
+minLenSent : IntMap (Nat, List (TokId nTok)) -> List (SentSym nTok) -> Nat -> Nat -> Maybe Nat
+minLenSent _ [] _ acc = Just acc
+minLenSent minMap (SSymTok _ :: rs) maxLen acc =
+  let acc1 = S acc
+  in if acc1 > maxLen then Nothing else minLenSent minMap rs maxLen acc1
+minLenSent minMap (SSymRef stId :: rs) maxLen acc =
+  case imLookup stId minMap of
+    Nothing => Nothing
+    Just (dLen, _) =>
+      let acc1 = acc + dLen
+      in if acc1 > maxLen then Nothing else minLenSent minMap rs maxLen acc1
+
+materializeSent : IntMap (Nat, List (TokId nTok)) -> Nat -> List (SentSym nTok) ->
+                  Nat -> SnocList (TokId nTok) -> Maybe (List (TokId nTok))
+materializeSent _ _ [] _ acc = Just (acc <>> [])
+materializeSent minMap maxLen (SSymTok t :: rs) len acc =
+  let len1 = S len
+  in if len1 > maxLen then Nothing
+     else materializeSent minMap maxLen rs len1 (acc :< t)
+materializeSent minMap maxLen (SSymRef stId :: rs) len acc =
+  case imLookup stId minMap of
+    Nothing => Nothing
+    Just (dLen, word) =>
+      let len1 = len + dLen
+      in if len1 > maxLen then Nothing
+         else materializeSent minMap maxLen rs len1 (foldl (:<) acc word)
+
+splitFirstRef : List (SentSym nTok) -> SnocList (SentSym nTok) ->
+                Maybe (List (SentSym nTok), Int, List (SentSym nTok))
+splitFirstRef [] _ = Nothing
+splitFirstRef (SSymTok t :: rs) pref = splitFirstRef rs (pref :< SSymTok t)
+splitFirstRef (SSymRef stId :: rs) pref = Just (pref <>> [], stId, rs)
+
+collectRefIndices : Nat -> List (SentSym nTok) -> SnocList Nat -> List Nat
+collectRefIndices _ [] acc = acc <>> []
+collectRefIndices idx (SSymTok _ :: rs) acc = collectRefIndices (S idx) rs acc
+collectRefIndices idx (SSymRef _ :: rs) acc = collectRefIndices (S idx) rs (acc :< idx)
+
+spliceAt : Nat -> List (SentSym nTok) -> List (SentSym nTok) -> List (SentSym nTok)
+spliceAt _ _ [] = []
+spliceAt Z repl (_ :: xs) = repl ++ xs
+spliceAt (S k) repl (x :: xs) = x :: spliceAt k repl xs
+
+insertSortedByLen : (Nat, List (SentSym nTok)) -> List (Nat, List (SentSym nTok)) -> List (Nat, List (SentSym nTok))
+insertSortedByLen x [] = [x]
+insertSortedByLen x@(lx, _) (y@(ly, _) :: ys) =
+  if lx <= ly then x :: y :: ys else y :: insertSortedByLen x ys
+
+record AmbSearchEnv (nTok : Nat) where
+  constructor MkAmbSearchEnv
+  aeTable          : GllTable nTok
+  aeEntryState     : Int
+  aeMaxLen         : Nat
+  aeMaxFormLen     : Nat
+  aeMinMap         : IntMap (Nat, List (TokId nTok))
+  aeMinBranchMap   : IntMap (List (SentSym nTok))
+  aeAllBranchesMap : IntMap (List (List (SentSym nTok)))
+  aeConfBranchMap  : IntMap (List (List (SentSym nTok)))
+
+record AmbBfsState (nTok : Nat) where
+  constructor MkAmbBfsState
+  abBuckets    : IntMap (List (List (SentSym nTok)), SnocList (List (SentSym nTok)))
+  abSeenForms  : IntMap (List (List (SentSym nTok)))
+  abTested     : IntMap (List (List (TokId nTok)))
+  abStepsUsed  : Nat
+  abExpansions : Nat
+
+record AmbSampleState (nTok : Nat) where
+  constructor MkAmbSampleState
+  asRng       : Bits32
+  asTested    : IntMap (List (List (TokId nTok)))
+  asStepsUsed : Nat
+  asAttempts  : Nat
+
+||| 100% pure, `%default total` bounded static ambiguity checker (AmbiDexter/SinBAD
+||| style).
+|||
+||| - If `verifiedIsDet vg` is `True`, returns `AmbiguityProvenDet` in O(1).
+||| - Otherwise computes shortest productive derivations per state, runs
+|||   conflict-prioritized shortest-first BFS followed by deterministic
+|||   xorshift32 derivation sampling up to `(maxWitnessLength, maxSearchSteps)`,
+|||   and verifies every candidate through the pure streaming GLL SPPF oracle
+|||   (zero false positives).
+||| - Returns `AmbiguityFound witness count` as soon as a genuine ambiguous
+|||   witness (`count > 1`) is verified, or `AmbiguityUnproven maxWitnessLength
+|||   maxSearchSteps` if the search budget is exhausted without finding one.
+export
+checkAmbiguity : {nTok : Nat} -> VerifiedGrammar nTok ->
+                 (maxWitnessLength : Nat) -> (maxSearchSteps : Nat) ->
+                 AmbiguityReport nTok
+checkAmbiguity vg maxWitnessLength maxSearchSteps =
+  if verifiedIsDet vg then AmbiguityProvenDet
+  else if maxSearchSteps == 0 then AmbiguityUnproven maxWitnessLength 0
+  else
+    withVerifiedGrammar vg $ \g, _, an, _ =>
+      let shortestV = computeShortestVect g maxWitnessLength
+          entryFin  = finOf g.entryState
+      in case index entryFin shortestV of
+           Nothing => AmbiguityUnproven maxWitnessLength maxSearchSteps
+           Just entrySe =>
+             let tbl = buildGllTable vg
+                 confBranchPairs : List (Int, Nat) =
+                   concatMap (\c => [(intOf c.stateId, c.branchA), (intOf c.stateId, c.branchB)]) an.conflicts
+                 isConfBr : Int -> Nat -> Bool =
+                   \stId, bIdx => any (\(s, b) => s == stId && b == bIdx) confBranchPairs
+                 minMap = buildMinMap g shortestV (allFinsList g.nStates) IMEmpty
+                 minBrMap = buildMinBranchMap g shortestV (allFinsList g.nStates) IMEmpty
+                 (allBrMap, confBrMap) = buildBranchMaps g minMap isConfBr (allFinsList g.nStates) IMEmpty IMEmpty
+                 maxFormLen = maxWitnessLength + maxWitnessLength + 8
+                 env = MkAmbSearchEnv tbl (intOf g.entryState) maxWitnessLength maxFormLen
+                                      minMap minBrMap allBrMap confBrMap
+                 bfsBudget = if maxSearchSteps <= 4 then maxSearchSteps
+                             else max 1 (divNatNZ (maxSearchSteps * 3) 4 ItIsSucc)
+                 maxExp = maxSearchSteps * 4 + 64
+                 initForm : List (SentSym nTok) = [SSymRef env.aeEntryState]
+                 initH = hashSentForm initForm
+                 initBuckets : IntMap (List (List (SentSym nTok)), SnocList (List (SentSym nTok))) =
+                   imInsert (cast entrySe.seLen) ([initForm], [<]) IMEmpty
+                 initSeen : IntMap (List (List (SentSym nTok))) =
+                   imInsert initH [initForm] IMEmpty
+                 bfs0 = MkAmbBfsState initBuckets initSeen IMEmpty 0 0
+             in case whileBinaryPure 18 bfs0 (bfsStep env bfsBudget maxExp) of
+                  Left (Left found) => found
+                  Left (Right bfsDone) => runSampling env bfsDone.abTested bfsDone.abStepsUsed
+                  Right bfsDone => runSampling env bfsDone.abTested bfsDone.abStepsUsed
+  where
+    buildMinMap : (g : FlatGrammar nTok) ->
+                  Vect g.nStates (Maybe (ShortestEntry nTok)) ->
+                  List (Fin g.nStates) ->
+                  IntMap (Nat, List (TokId nTok)) ->
+                  IntMap (Nat, List (TokId nTok))
+    buildMinMap _ _ [] acc = acc
+    buildMinMap g sv (s :: ss) acc =
+      case index s sv of
+        Nothing => buildMinMap g sv ss acc
+        Just se => buildMinMap g sv ss (imInsert (finToInt s) (se.seLen, se.seWord) acc)
+
+    buildMinBranchMap : (g : FlatGrammar nTok) ->
+                        Vect g.nStates (Maybe (ShortestEntry nTok)) ->
+                        List (Fin g.nStates) ->
+                        IntMap (List (SentSym nTok)) ->
+                        IntMap (List (SentSym nTok))
+    buildMinBranchMap _ _ [] acc = acc
+    buildMinBranchMap g sv (s :: ss) acc =
+      case index s sv of
+        Nothing => buildMinBranchMap g sv ss acc
+        Just se => buildMinBranchMap g sv ss (imInsert (finToInt s) se.seRhs acc)
+
+    buildBranchMaps : (g : FlatGrammar nTok) ->
+                      IntMap (Nat, List (TokId nTok)) ->
+                      (Int -> Nat -> Bool) ->
+                      List (Fin g.nStates) ->
+                      IntMap (List (List (SentSym nTok))) ->
+                      IntMap (List (List (SentSym nTok))) ->
+                      (IntMap (List (List (SentSym nTok))), IntMap (List (List (SentSym nTok))))
+    buildBranchMaps _ _ _ [] allM confM = (allM, confM)
+    buildBranchMaps g minMap isConfBr (s :: ss) allM confM =
+      let stId = finToInt s
+          st = index s g.states
+          (confPairs, normPairs) = partitionBrs stId st.branches [] []
+          confList = map snd confPairs
+          allList  = confList ++ map snd normPairs
+      in buildBranchMaps g minMap isConfBr ss
+                         (imInsert stId allList allM)
+                         (if isNil confList then confM else imInsert stId confList confM)
+      where
+        partitionBrs : Int -> List (FlatBranch nTok g.nStates) ->
+                       List (Nat, List (SentSym nTok)) -> List (Nat, List (SentSym nTok)) ->
+                       (List (Nat, List (SentSym nTok)), List (Nat, List (SentSym nTok)))
+        partitionBrs _ [] cs ns = (cs, ns)
+        partitionBrs stId (br :: brs) cs ns =
+          let rhs = flatRhsToSent br.rhs [<]
+          in case minLenSent minMap rhs maxWitnessLength 0 of
+               Nothing => partitionBrs stId brs cs ns
+               Just ml =>
+                 if isConfBr stId br.branchIdx
+                   then partitionBrs stId brs (insertSortedByLen (ml, rhs) cs) ns
+                   else partitionBrs stId brs cs (insertSortedByLen (ml, rhs) ns)
+
+    testCandidate : AmbSearchEnv nTok ->
+                    List (TokId nTok) ->
+                    IntMap (List (List (TokId nTok))) ->
+                    (Maybe Nat, Bool, IntMap (List (List (TokId nTok))))
+    testCandidate env word tested =
+      let h = hashTokWord word
+          b = fromMaybe [] (imLookup h tested)
+      in if listElemEq word b
+           then (Nothing, False, tested)
+           else
+             let tested1 = imInsert h (word :: b) tested
+             in (checkTokensAmbiguous env.aeTable word, True, tested1)
+
+    enqueueExpansions : AmbSearchEnv nTok ->
+                        List (SentSym nTok) ->
+                        List (SentSym nTok) ->
+                        List (List (SentSym nTok)) ->
+                        IntMap (List (List (SentSym nTok)), SnocList (List (SentSym nTok))) ->
+                        IntMap (List (List (SentSym nTok))) ->
+                        (IntMap (List (List (SentSym nTok)), SnocList (List (SentSym nTok))),
+                         IntMap (List (List (SentSym nTok))))
+    enqueueExpansions _ _ _ [] buckets seen = (buckets, seen)
+    enqueueExpansions env pref suf (rhs :: rest) buckets seen =
+      let expanded = pref ++ rhs ++ suf
+      in if length expanded > env.aeMaxFormLen
+           then enqueueExpansions env pref suf rest buckets seen
+           else case minLenSent env.aeMinMap expanded env.aeMaxLen 0 of
+                  Nothing => enqueueExpansions env pref suf rest buckets seen
+                  Just ml =>
+                    let h = hashSentForm expanded
+                        sb = fromMaybe [] (imLookup h seen)
+                    in if listElemEq expanded sb
+                         then enqueueExpansions env pref suf rest buckets seen
+                         else
+                           let seen1 = imInsert h (expanded :: sb) seen
+                               bKey : Int = cast ml
+                               oldB = fromMaybe ([], [<]) (imLookup bKey buckets)
+                               buckets1 = imInsert bKey (bucketPush expanded oldB) buckets
+                           in enqueueExpansions env pref suf rest buckets1 seen1
+
+    bfsStep : AmbSearchEnv nTok -> Nat -> Nat -> AmbBfsState nTok ->
+              Either (Either (AmbiguityReport nTok) (AmbBfsState nTok)) (AmbBfsState nTok)
+    bfsStep env bfsBudget maxExp st =
+      if st.abStepsUsed >= bfsBudget || st.abExpansions >= maxExp
+        then Left (Right st)
+        else case imFindMinPred (\(f, _) => not (isNil f)) st.abBuckets of
+               Nothing => Left (Right st)
+               Just (bKey, bPair) =>
+                 case bucketPop bPair of
+                   Nothing => Left (Right st)
+                   Just (form, bPair1) =>
+                     let buckets1 = imInsert bKey bPair1 st.abBuckets
+                         (mHit, steps1, tested1) =
+                           case materializeSent env.aeMinMap env.aeMaxLen form 0 [<] of
+                             Nothing => (Nothing, st.abStepsUsed, st.abTested)
+                             Just word =>
+                               let (res, wasNew, t1) = testCandidate env word st.abTested
+                                   s1 = if wasNew then S st.abStepsUsed else st.abStepsUsed
+                               in (map (\cnt => AmbiguityFound word cnt) res, s1, t1)
+                     in case mHit of
+                          Just found => Left (Left found)
+                          Nothing =>
+                            let (buckets2, seen2) =
+                                  case splitFirstRef form [<] of
+                                    Nothing => (buckets1, st.abSeenForms)
+                                    Just (pref, targetSt, suf) =>
+                                      let brs = fromMaybe [] (imLookup targetSt env.aeAllBranchesMap)
+                                      in enqueueExpansions env pref suf brs buckets1 st.abSeenForms
+                            in Right (MkAmbBfsState buckets2 seen2 tested1 steps1 (S st.abExpansions))
+
+    sampleOneCandidate : AmbSearchEnv nTok -> Bits32 -> (Maybe (List (TokId nTok)), Bits32)
+    sampleOneCandidate env rng0 =
+      let (targetLen, rng1) : (Nat, Bits32) =
+            if env.aeMaxLen == 0 then (Z, rng0)
+            else let (rOff, r1) = rngBound rng0 env.aeMaxLen in (S rOff, r1)
+          maxExpSteps = env.aeMaxLen * 4 + 8
+          initSyms : List (SentSym nTok) = [SSymRef env.aeEntryState]
+          (finalSyms, rngFinal) =
+            case whileBinaryPure 10 (the Nat 0, initSyms, rng1) (expandOne targetLen maxExpSteps) of
+              Left done       => done
+              Right (_, s, r) => (s, r)
+      in (materializeSent env.aeMinMap env.aeMaxLen finalSyms 0 [<], rngFinal)
+      where
+        expandOne : Nat -> Nat -> (Nat, List (SentSym nTok), Bits32) ->
+                    Either (List (SentSym nTok), Bits32) (Nat, List (SentSym nTok), Bits32)
+        expandOne targetLen maxExpSteps (eStep, syms, rng) =
+          if eStep >= maxExpSteps then Left (syms, rng)
+          else
+            let refIdxs = collectRefIndices 0 syms [<]
+            in case refIdxs of
+                 [] => Left (syms, rng)
+                 (_ :: _) =>
+                   case minLenSent env.aeMinMap syms env.aeMaxLen 0 of
+                     Nothing => Left (syms, rng)
+                     Just curMin =>
+                       let (slotPos, rng1) = rngBound rng (length refIdxs)
+                       in case listNth slotPos refIdxs of
+                            Nothing => Left (syms, rng1)
+                            Just symIdx =>
+                              case listNth symIdx syms of
+                                Just (SSymRef stId) =>
+                                  let minRhs = fromMaybe [] (imLookup stId env.aeMinBranchMap)
+                                      (chosenRhs, rng2) =
+                                        if curMin >= targetLen || eStep >= env.aeMaxLen * 2 + 4
+                                          then (minRhs, rng1)
+                                          else
+                                            let confBrs = fromMaybe [] (imLookup stId env.aeConfBranchMap)
+                                                allBrs  = fromMaybe [] (imLookup stId env.aeAllBranchesMap)
+                                                (bias, rng1a) = rngBound rng1 4
+                                                pool = if not (isNil confBrs) && bias /= 0 then confBrs else allBrs
+                                            in case pool of
+                                                 [] => (minRhs, rng1a)
+                                                 (_ :: _) =>
+                                                   let (bIdx, rng1b) = rngBound rng1a (length pool)
+                                                   in (fromMaybe minRhs (listNth bIdx pool), rng1b)
+                                      candSyms = spliceAt symIdx chosenRhs syms
+                                      nextSyms =
+                                        if length candSyms <= env.aeMaxFormLen &&
+                                           isJust (minLenSent env.aeMinMap candSyms env.aeMaxLen 0)
+                                          then candSyms
+                                          else spliceAt symIdx minRhs syms
+                                  in Right (S eStep, nextSyms, rng2)
+                                Just (SSymTok _) => Left (syms, rng1)
+                                Nothing          => Left (syms, rng1)
+
+    runSampling : AmbSearchEnv nTok -> IntMap (List (List (TokId nTok))) -> Nat -> AmbiguityReport nTok
+    runSampling env tested0 steps0 =
+      if steps0 >= maxSearchSteps
+        then AmbiguityUnproven maxWitnessLength maxSearchSteps
+        else
+          let remBudget = minus maxSearchSteps steps0
+              maxAtt = remBudget * 3 + 16
+              st0 = MkAmbSampleState 0x517cc1b7 tested0 steps0 0
+          in case whileBinaryPure 18 st0 (sampleStep maxAtt) of
+               Left rep => rep
+               Right _  => AmbiguityUnproven maxWitnessLength maxSearchSteps
+      where
+        sampleStep : Nat -> AmbSampleState nTok -> Either (AmbiguityReport nTok) (AmbSampleState nTok)
+        sampleStep maxAtt st =
+          if st.asStepsUsed >= maxSearchSteps || st.asAttempts >= maxAtt
+            then Left (AmbiguityUnproven maxWitnessLength maxSearchSteps)
+            else
+              let (mWord, rng1) = sampleOneCandidate env st.asRng
+              in case mWord of
+                   Nothing =>
+                     Right (MkAmbSampleState rng1 st.asTested st.asStepsUsed (S st.asAttempts))
+                   Just word =>
+                     let (mCnt, wasNew, tested1) = testCandidate env word st.asTested
+                     in case mCnt of
+                          Just cnt => Left (AmbiguityFound word cnt)
+                          Nothing =>
+                            let s1 = if wasNew then S st.asStepsUsed else st.asStepsUsed
+                            in Right (MkAmbSampleState rng1 tested1 s1 (S st.asAttempts))

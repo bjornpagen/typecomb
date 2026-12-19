@@ -14,11 +14,29 @@ WASM_OUT="${REPO_ROOT}/src/wasm/Kernel.idr.wasm"
 SHA_OUT="${REPO_ROOT}/src/wasm/Kernel.idr.sha256"
 
 UPSTREAM_IDRIS2="${IDRIS_LLVM_ROOT}/.toolchain/idris2/bin/idris2"
-UNIFIED_COMPILER="${IDRIS_LLVM_ROOT}/build/self/native/idris-llvm"
-PKG_PATH="${IDRIS_LLVM_ROOT}/build/hosted/current/prefix/idris2-0.8.0"
+if [[ -z "${UNIFIED_COMPILER:-}" ]]; then
+  if [[ -x "${IDRIS_LLVM_ROOT}/build/self/native/idris-llvm" ]]; then
+    UNIFIED_COMPILER="${IDRIS_LLVM_ROOT}/build/self/native/idris-llvm"
+  else
+    UNIFIED_COMPILER="${IDRIS_LLVM_ROOT}/build/hosted/current/exec/idris-llvm"
+  fi
+fi
+HOST_PKG_PATH="${IDRIS_LLVM_ROOT}/build/hosted/current/prefix/idris2-0.8.0"
+PKG_PATH="${PREFIX_DIR}/idris2-0.8.0"
 export PATH="${IDRIS_LLVM_ROOT}/.toolchain/chez/bin:${PATH}"
 export IDRIS_LLVM_ROOT
 export IDRIS_LLVM_RUNTIME_DIR="${IDRIS_LLVM_RUNTIME_DIR:-${IDRIS_LLVM_ROOT}/build/hosted/current/runtime}"
+
+sync_host_pkgs() {
+  mkdir -p "${PKG_PATH}"
+  for dep in "${HOST_PKG_PATH}"/*; do
+    local base_name
+    base_name="$(basename -- "${dep}")"
+    if [[ "${base_name}" != typecomb-* ]]; then
+      ln -sfn "${dep}" "${PKG_PATH}/${base_name}"
+    fi
+  done
+}
 
 MODE="${1:-all}"
 
@@ -30,6 +48,7 @@ build_upstream() {
 build_pkg() {
   echo "[build-idris] Installing idris/typecomb.ipkg into ${PREFIX_DIR} with idris-llvm (--total -Werror)..."
   mkdir -p "${PREFIX_DIR}" "${BUILD_DIR}"
+  sync_host_pkgs
   rm -rf "${REPO_ROOT}/idris/build"
   "${UNIFIED_COMPILER}" \
     --install-pkg "${REPO_ROOT}/idris/typecomb.ipkg" \
@@ -40,6 +59,7 @@ build_pkg() {
 build_wasm() {
   echo "[build-idris] Compiling freestanding Wasm64+SIMD128 Typecomb.Wasm.Kernel..."
   mkdir -p "${BUILD_DIR}" "$(dirname -- "${WASM_OUT}")"
+  sync_host_pkgs
   "${UNIFIED_COMPILER}" \
     --library --target=wasm64-unknown-unknown --total \
     --source-dir "${REPO_ROOT}/idris/wasm" \

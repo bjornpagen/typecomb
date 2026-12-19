@@ -1,17 +1,22 @@
 // Public exports of `typecomb`: ultra-lean typed TypeScript shell backed 100% by Idris 2 Wasm64.
 
 export {
+	type AmbiguityAnalysis,
+	type AnalysisReport,
+	type AnalyzeOptions,
 	compile,
 	type Compiled,
 	type CompiledEntry,
 	type CompileOptions,
 	type ExecutionTier,
+	type GluingStrategy,
 	type LarkArtifact,
 	type LarkDialect,
 	type LarkGuarantees,
 	type LarkOptions,
 	type LarkProblem,
-	type LarkResult
+	type LarkResult,
+	type LarkStats
 } from "./compile.ts"
 export {
 	type Ambiguity,

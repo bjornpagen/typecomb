@@ -3,10 +3,11 @@
 ||| Freestanding Wasm64 + SIMD128 `idris2ts` Kernel for `typecomb`.
 |||
 ||| 100% pure, `%default total`, zero `IO`, zero `AllocCaf`, zero Wasm imports.
-||| Exposes 5 closed `idris2ts` boundary operations over `TGS1` specs,
+||| Exposes 6 closed `idris2ts` boundary operations over `TGS1` specs,
 ||| precompiled flat `TGC1` artifacts, and self-contained `"HDT1"` tapes:
+|||   - `analyzeSpec`      : static tier + bounded ambiguity witness search
 |||   - `compileSpec`      : decode `TGS1` + compile DFA & syntax once -> `TGC1` binary
-|||   - `emitLarkFromSpec` : certified `openai-lark` / `hadal-lark` + SHA-256 + TapeMap
+|||   - `emitLarkFromSpec` : certified `openai-lark` / `hadal-lark` + SHA-256 + stats + TapeMap
 |||   - `lexCompiled`      : zero-recompile flat `TGC1` DFA maximal-munch + lazy Reps lexing
 |||   - `parseCompiled`    : zero-recompile flat `TGC1` lex + Tier 0 LL(1)/Pratt VM (or Tier 1 GLL)
 |||   - `verifyHdt1Bytes`  : strict fail-closed `"HDT1"` magic/len/SHA-256/span verifier
@@ -29,6 +30,7 @@ import Typecomb.Core.Finite
 import Typecomb.Core.Prec
 import Typecomb.Core.Syn
 import Typecomb.Engine.Det
+import Typecomb.Engine.Gll
 import Typecomb.Hadal.Tape
 import Typecomb.Lark.Emit
 import Typecomb.Lex.Dfa
@@ -58,21 +60,39 @@ record ParsedEvents where
   events : List Bits32          -- Flat 4-u32 quads: [tagId, aux, startByte, endByte, ...]
 
 public export
+record AnalyzeResult where
+  constructor MkAnalyzeResult
+  tier            : Bits8
+  isDeterministic : Bool
+  nStates         : Bits32
+  dfaStates       : Bits32
+  dfaClasses      : Bits32
+  ambiguityTag    : Bits8        -- 0=ProvenDet, 1=Found, 2=Unproven, 3=Skipped
+  witnessToks     : List Bits32
+  witnessCount    : Bits32
+  maxWitnessLen   : Bits32
+  maxSearchSteps  : Bits32
+
+public export
 record LarkBundle where
   constructor MkLarkBundle
-  grammarText : String
-  sha256Hex   : String
-  lexEquiv    : Bool
-  syntaxEquiv : Bool
-  tapeBiject  : Bool
-  ruleNames   : List String
-  ruleOrigIds : List Bits32
-  branchRules : List Bits32
-  branchIdxs  : List Bits32
-  branchOrigR : List Bits32
-  branchOrigB : List Bits32
-  tokNames    : List String
-  tokOrigIds  : List Bits32
+  grammarText    : String
+  sha256Hex      : String
+  certifiedExact : Bool
+  lexEquiv       : Bool
+  syntaxEquiv    : Bool
+  tapeBiject     : Bool
+  statsBytes     : Bits32
+  statsRules     : Bits32
+  statsTerminals : Bits32
+  ruleNames      : List String
+  ruleOrigIds    : List Bits32
+  branchRules    : List Bits32
+  branchIdxs     : List Bits32
+  branchOrigR    : List Bits32
+  branchOrigB    : List Bits32
+  tokNames       : List String
+  tokOrigIds     : List Bits32
 
 public export
 data KernelErr
@@ -80,8 +100,10 @@ data KernelErr
   | ErrGrammar String
   | ErrLex Bits32 Bits32 Bits32 Bits8
   | ErrParse Bits32 Bits32 String (List Bits32)  -- startByte, endByte, message, expected
+  | ErrUnexpectedToken Bits32 Bits32 Bits32 Bits32 (List Bits32) -- startByte, endByte, tokId, tokenIndex, expected
   | ErrAmbiguous Bits32 Bits32 Bits32
   | ErrLark String
+  | ErrLarkTooLarge Bits32 Bits32
   | ErrTape String
 
 ------------------------------------------------------------------------------
@@ -1410,12 +1432,12 @@ stSpanBytes toks tokCount textLen startPos endPos =
         pure (cast o1, cast o1)
 
 detSyntaxErr : Cursor -> TgcHeader -> STVec s PureTok -> Int -> Int -> Int -> List Bits32 -> ST s KernelErr
-detSyntaxErr tgcBase hdr toks tokCount textLen pos expected =
+detSyntaxErr _ _ toks tokCount textLen pos expected =
   if pos < tokCount && pos >= 0
     then do
       tk <- stTokAt toks pos
-      let nm = readTgcTokName tgcBase hdr tk.tokId
-      pure (ErrParse (cast tk.startByte) (cast tk.endByte) ("unexpected " ++ nm) expected)
+      pure (ErrUnexpectedToken (cast tk.startByte) (cast tk.endByte)
+                               (cast tk.tokId) (cast pos) expected)
     else pure (ErrParse (cast textLen) (cast textLen) "unexpected end of input" expected)
 
 detExpectedFromPredict : Cursor -> TgcDetHdr -> Int -> List Bits32
@@ -2413,7 +2435,7 @@ walkPureSppfQuads ctx =
 
 buildPureParseError : Cursor -> TgcHeader -> PGllTable ->
                       IntMap PureTok -> Int -> Int -> Maybe (Int, Int, Int, Int) -> KernelErr
-buildPureParseError tgcBase hdr tbl tokMap tokCount textLen mLayoutErr =
+buildPureParseError _ _ tbl tokMap tokCount textLen mLayoutErr =
   let (_, errCtx) = runPureGll False False tbl tokMap tokCount textLen
       expected = pExpectedFromFrontier errCtx.pcFrontier
   in case errCtx.pcLayoutErr <|> mLayoutErr of
@@ -2424,13 +2446,13 @@ buildPureParseError tgcBase hdr tbl tokMap tokCount textLen mLayoutErr =
          if errCtx.pcPos < tokCount
            then case imLookup errCtx.pcPos tokMap of
                   Just tk =>
-                    let foundName = readTgcTokName tgcBase hdr tk.tokId
-                    in ErrParse (cast tk.startByte) (cast tk.endByte) ("unexpected " ++ foundName) expected
+                    ErrUnexpectedToken (cast tk.startByte) (cast tk.endByte)
+                                       (cast tk.tokId) (cast errCtx.pcPos) expected
                   Nothing => ErrParse (cast textLen) (cast textLen) "unexpected end of input" expected
            else ErrParse (cast textLen) (cast textLen) "unexpected end of input" expected
 
 ------------------------------------------------------------------------------
--- Five Exported Freestanding Wasm64 `idris2ts` Entry Points
+-- Six Exported Freestanding Wasm64 `idris2ts` Entry Points
 ------------------------------------------------------------------------------
 
 detErrMsg : DetBuildErr -> String
@@ -2486,37 +2508,86 @@ compileSpec spec = do
         tierB isDet (cast flat.nStates) (cast dfa.nStates) (cast dfa.nClasses)
         dfa.hasNonAccCycle synBytes)
 
+export
+analyzeSpec : (spec : Packed) -> (checkAmbig : Bits8) ->
+              (maxWitnessLen : Bits32) -> (maxSearchSteps : Bits32) ->
+              Either KernelErr AnalyzeResult
+analyzeSpec spec checkAmbig maxWitnessLen maxSearchSteps = do
+  doCheck <- decodeFlag01 "checkAmbig" checkAmbig
+  ds  <- decodeSpec spec
+  dfa <- compileDecodedLexer ds
+  vg  <- compileDecodedGrammar ds dfa
+  let flat  = verifiedFlat vg
+      tByte = tierToBits8 (verifiedTier vg)
+      isDet = verifiedIsDet vg
+      nSt : Bits32 = cast flat.nStates
+      dSt : Bits32 = cast dfa.nStates
+      dCl : Bits32 = cast dfa.nClasses
+  if not doCheck
+    then Right (MkAnalyzeResult tByte isDet nSt dSt dCl 3 [] 0 maxWitnessLen maxSearchSteps)
+    else case checkAmbiguity vg (cast maxWitnessLen) (cast maxSearchSteps) of
+           AmbiguityProvenDet =>
+             Right (MkAnalyzeResult tByte isDet nSt dSt dCl 0 [] 0 maxWitnessLen maxSearchSteps)
+           AmbiguityFound witness cnt =>
+             Right (MkAnalyzeResult tByte isDet nSt dSt dCl 1
+                      (map (\t => cast (intOf t)) witness) (cast cnt)
+                      maxWitnessLen maxSearchSteps)
+           AmbiguityUnproven mLen mSteps =>
+             Right (MkAnalyzeResult tByte isDet nSt dSt dCl 2 [] 0 (cast mLen) (cast mSteps))
+
 decodeDialect : Bits8 -> Either KernelErr LarkDialect
 decodeDialect 0 = Right OpenAiLark
 decodeDialect 1 = Right HadalLark
 decodeDialect b = Left (ErrBadWire ("invalid dialect code " ++ show b))
 
+decodeGluingStrategy : Bits8 -> Either KernelErr GluingStrategy
+decodeGluingStrategy 0 = Right GluingStrict
+decodeGluingStrategy 1 = Right GluingAllowUnsafe
+decodeGluingStrategy b = Left (ErrBadWire ("invalid gluingStrategy code " ++ show b))
+
+findTooLarge : List (LarkProblem tok rule) -> Maybe (Nat, Nat)
+findTooLarge [] = Nothing
+findTooLarge (GrammarTooLarge actual lim :: _) = Just (actual, lim)
+findTooLarge (_ :: rest) = findTooLarge rest
+
 export
 emitLarkFromSpec : (spec : Packed) -> (dialect : Bits8) -> (compact : Bits8) ->
+                   (gluingStrategy : Bits8) -> (maxBytes : Bits32) ->
                    Either KernelErr LarkBundle
-emitLarkFromSpec spec dialect compact = do
+emitLarkFromSpec spec dialect compact gluingStrategy maxBytes = do
   dial   <- decodeDialect dialect
   isComp <- decodeFlag01 "compact" compact
+  gluing <- decodeGluingStrategy gluingStrategy
+  let mMaxBytes : Maybe Nat = if maxBytes == 0 then Nothing else Just (cast maxBytes)
   ds     <- decodeSpec spec
   dfa    <- compileDecodedLexer ds
   vg     <- compileDecodedGrammar ds dfa
   let opts = MkLarkOptions dial isComp Nothing
                (tokNameLookup ds.toks) (ruleNameLookup ds.ruleNames)
+               gluing mMaxBytes
   let rxFn : Fin ds.nTok -> Rx = \i => (index i ds.toks).rx
   case emitLarkFin opts vg dfa rxFn of
     Left probs =>
-      let fmtTok : TokId ds.nTok -> String = \t => tokNameLookup ds.toks (finOf t)
-          msg = joinStrWith "; " (map (renderLarkProblem fmtTok (ruleNameLookup ds.ruleNames)) probs)
-      in Left (ErrLark msg)
+      case findTooLarge probs of
+        Just (actual, lim) => Left (ErrLarkTooLarge (cast actual) (cast lim))
+        Nothing =>
+          let fmtTok : TokId ds.nTok -> String = \t => tokNameLookup ds.toks (finOf t)
+              msg = joinStrWith "; " (map (renderLarkProblem fmtTok (ruleNameLookup ds.ruleNames)) probs)
+          in Left (ErrLark msg)
     Right cert =>
       let tm = larkTapeMap cert
           g  = larkGuarantees cert
+          st = larkStats cert
       in Right (MkLarkBundle
            (larkGrammarText cert)
            (sha256ToHex (larkGrammarHash cert))
+           (certifiedExact g)
            g.lexEquiv
            g.syntaxEquiv
            g.tapeBijection
+           (cast st.bytes)
+           (cast st.rules)
+           (cast st.terminals)
            (map fst tm.ruleIdOfName)
            (map (cast . snd) tm.ruleIdOfName)
            (map (\(lr, _, _, _) => cast lr) tm.branchMap)

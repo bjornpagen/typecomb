@@ -96,6 +96,50 @@ Finite LarkDialect where
   fromTo OpenAiLark = Refl
   fromTo HadalLark  = Refl
 
+||| Lexical gluing certification strategy for Lark emission.
+public export
+data GluingStrategy
+  = GluingStrict
+  | GluingAllowUnsafe
+
+public export
+Eq GluingStrategy where
+  GluingStrict      == GluingStrict      = True
+  GluingStrict      == GluingAllowUnsafe = False
+  GluingAllowUnsafe == GluingStrict      = False
+  GluingAllowUnsafe == GluingAllowUnsafe = True
+
+public export
+Ord GluingStrategy where
+  compare GluingStrict      GluingStrict      = EQ
+  compare GluingStrict      GluingAllowUnsafe = LT
+  compare GluingAllowUnsafe GluingStrict      = GT
+  compare GluingAllowUnsafe GluingAllowUnsafe = EQ
+
+public export
+DecEq GluingStrategy where
+  decEq GluingStrict      GluingStrict      = Yes Refl
+  decEq GluingAllowUnsafe GluingAllowUnsafe = Yes Refl
+  decEq GluingStrict      GluingAllowUnsafe = No (\case Refl impossible)
+  decEq GluingAllowUnsafe GluingStrict      = No (\case Refl impossible)
+
+public export
+Show GluingStrategy where
+  show GluingStrict      = "strict"
+  show GluingAllowUnsafe = "allow-unsafe"
+
+public export
+Finite GluingStrategy where
+  card = 2
+  toFin GluingStrict      = FZ
+  toFin GluingAllowUnsafe = FS FZ
+  fromFin FZ              = GluingStrict
+  fromFin (FS FZ)         = GluingAllowUnsafe
+  toFrom FZ               = Refl
+  toFrom (FS FZ)          = Refl
+  fromTo GluingStrict     = Refl
+  fromTo GluingAllowUnsafe = Refl
+
 ||| Emission configuration for `emitLark` / `emitLarkFin`.
 public export
 record LarkOptions (nTok : Nat) where
@@ -105,8 +149,11 @@ record LarkOptions (nTok : Nat) where
   projectLayoutToBraces : Maybe (TokId nTok, TokId nTok, TokId nTok)
   tokenNames            : Fin nTok -> String
   ruleNames             : Nat -> String
+  gluingStrategy        : GluingStrategy
+  maxBytes              : Maybe Nat
 
-||| Default readable options with synthesized numeric names and strict layout rejection.
+||| Default readable options with synthesized numeric names, strict layout
+||| rejection, strict gluing certification, and no byte-size cap.
 public export
 defaultLarkOptions : {nTok : Nat} -> LarkDialect -> LarkOptions nTok
 defaultLarkOptions d =
@@ -116,6 +163,8 @@ defaultLarkOptions d =
     Nothing
     (\i => "tok_" ++ show (finToNat i))
     (\r => "rule_" ++ show r)
+    GluingStrict
+    Nothing
 
 ||| Exact bijection table aligning emitted Lark rules, branches, and terminals
 ||| with original grammar rule/branch indices and `TokId`s for Hadal `HDT1`
@@ -203,11 +252,39 @@ Show LarkGuarantees where
     ", tapeBijection = " ++ show g.tapeBijection ++
     ", layoutProjected = " ++ show g.layoutProjected ++ " }"
 
+||| True iff lexical equivalence, syntactic equivalence, and Hadal HDT1 tape
+||| bijection are all statically certified (`GluingStrict`).
+public export
+certifiedExact : LarkGuarantees -> Bool
+certifiedExact g = g.lexEquiv && g.syntaxEquiv && g.tapeBijection
+
+||| Size and structure metrics for an emitted `CertifiedLark` grammar.
+public export
+record LarkStats where
+  constructor MkLarkStats
+  bytes     : Nat
+  rules     : Nat
+  terminals : Nat
+
+public export
+Eq LarkStats where
+  a == b =
+    a.bytes == b.bytes &&
+    a.rules == b.rules &&
+    a.terminals == b.terminals
+
+public export
+Show LarkStats where
+  show s =
+    "MkLarkStats { bytes = " ++ show s.bytes ++
+    ", rules = " ++ show s.rules ++
+    ", terminals = " ++ show s.terminals ++ " }"
+
 ||| Unforgeable certified Lark grammar artifact.
 ||| Constructor is strictly module-private; the only way to obtain a
 ||| `CertifiedLark` is via `emitLark` or `emitLarkFin`, which statically verify
-||| lexical equivalence, syntactic equivalence, layout handling, and SHA-256
-||| / `LarkTapeMap` alignment.
+||| lexical equivalence (under `GluingStrict`), syntactic equivalence, layout
+||| handling, size bounds, and SHA-256 / `LarkTapeMap` alignment.
 export
 data CertifiedLark : (nTok : Nat) -> Type where
   MkCertifiedLark :
@@ -216,27 +293,32 @@ data CertifiedLark : (nTok : Nat) -> Type where
     (hash       : Sha256Digest) ->
     (tapeMap    : LarkTapeMap) ->
     (guarantees : LarkGuarantees) ->
+    (stats      : LarkStats) ->
     CertifiedLark nTok
 
 export
 larkDialect : CertifiedLark nTok -> LarkDialect
-larkDialect (MkCertifiedLark d _ _ _ _) = d
+larkDialect (MkCertifiedLark d _ _ _ _ _) = d
 
 export
 larkGrammarText : CertifiedLark nTok -> String
-larkGrammarText (MkCertifiedLark _ g _ _ _) = g
+larkGrammarText (MkCertifiedLark _ g _ _ _ _) = g
 
 export
 larkGrammarHash : CertifiedLark nTok -> Sha256Digest
-larkGrammarHash (MkCertifiedLark _ _ h _ _) = h
+larkGrammarHash (MkCertifiedLark _ _ h _ _ _) = h
 
 export
 larkTapeMap : CertifiedLark nTok -> LarkTapeMap
-larkTapeMap (MkCertifiedLark _ _ _ tm _) = tm
+larkTapeMap (MkCertifiedLark _ _ _ tm _ _) = tm
 
 export
 larkGuarantees : CertifiedLark nTok -> LarkGuarantees
-larkGuarantees (MkCertifiedLark _ _ _ _ g) = g
+larkGuarantees (MkCertifiedLark _ _ _ _ g _) = g
+
+export
+larkStats : CertifiedLark nTok -> LarkStats
+larkStats (MkCertifiedLark _ _ _ _ _ st) = st
 
 --------------------------------------------------------------------------------
 -- Pure Total FIPS 180-4 SHA-256 (Bit-Exact with `Typecomb.Hadal.Tape`)
@@ -1096,12 +1178,13 @@ topoOrderEmittedToks {nTok} subMat neededMask =
   in filter (\t => member t neededMask) (concat sccs)
 
 certifyLexEquiv : {nTok : Nat} ->
+                  GluingStrategy ->
                   (g : FlatGrammar nTok) ->
                   CompiledDfa nTok ->
                   Vect nTok (BitMask nTok) ->
                   BitMask nTok ->
                   Either (List (LarkProblem (TokId nTok) Nat)) (LexCert nTok)
-certifyLexEquiv {nTok} g dfa adjMat usedParseToks =
+certifyLexEquiv {nTok} strategy g dfa adjMat usedParseToks =
   let shadowedProbs : List (LarkProblem (TokId nTok) Nat) =
         mapMaybe (\(sh, by) =>
                    case g.roleOf sh of
@@ -1114,51 +1197,125 @@ certifyLexEquiv {nTok} g dfa adjMat usedParseToks =
                         Parse => False
                         Skip  => not (member t shadowedMask))
                (allFinsList nTok)
-      -- Collect all adjacent parse-token pairs `(t1, t2)` that merge under maximal munch.
-      mergingPairs : List (Fin nTok, Fin nTok) =
-        concatMap (\t1 =>
-                    case g.roleOf t1 of
-                      Skip => []
-                      Parse =>
-                        mapMaybe (\t2 =>
-                                   case g.roleOf t2 of
-                                     Skip => Nothing
-                                     Parse =>
-                                       if tokensCanMerge dfa t1 t2
-                                         then Just (t1, t2)
-                                         else Nothing)
-                                 (toFins (index t1 adjMat)))
-                  (allFinsList nTok)
-      gluingMat : Vect nTok (BitMask nTok) =
-        foldl (\m, (t1, t2) => updateAt t1 (\cur => union cur (singleton t2)) m)
-              (replicate nTok (emptyMask {n = nTok}))
-              mergingPairs
       subMat = computeSubtractMatrix dfa
       neededMask = closeNeededToks subMat (union usedParseToks (fromList allSkips))
       emittedToks = topoOrderEmittedToks subMat neededMask
+      emptyGlue : Vect nTok (BitMask nTok) = replicate nTok (emptyMask {n = nTok})
   in case shadowedProbs of
        (_ :: _) => Left shadowedProbs
        [] =>
-         case mergingPairs of
-           [] =>
-             Right (MkLexCert (not (isNil allSkips)) False emittedToks subMat allSkips [] [] [] gluingMat)
-           (_ :: _) =>
-             -- Check Universal Separator Theorem over live skip tokens.
-             let leftSafe =
-                   filter (\sk => all (\(t1, _) => not (tokensCanMerge dfa t1 sk)) mergingPairs) allSkips
-                 rightSafe =
-                   filter (\sk => all (\(_, t2) => not (tokensCanMerge dfa sk t2)) mergingPairs) allSkips
-                 universal =
-                   filter (\sk => all (\(t1, t2) => not (tokensCanMerge dfa t1 sk) &&
-                                                    not (tokensCanMerge dfa sk t2)) mergingPairs) allSkips
-             in case universal of
-                  (_ :: _) =>
-                    Right (MkLexCert False True emittedToks subMat allSkips universal leftSafe rightSafe gluingMat)
+         case strategy of
+           GluingAllowUnsafe =>
+             -- Compact %ignore mode: bypasses gluing-class splitting; guarantees report lexEquiv=False.
+             Right (MkLexCert (not (isNil allSkips)) False emittedToks subMat allSkips [] [] [] emptyGlue)
+           GluingStrict =>
+             let mergingPairs : List (Fin nTok, Fin nTok) =
+                   concatMap (\t1 =>
+                               case g.roleOf t1 of
+                                 Skip => []
+                                 Parse =>
+                                   mapMaybe (\t2 =>
+                                              case g.roleOf t2 of
+                                                Skip => Nothing
+                                                Parse =>
+                                                  if tokensCanMerge dfa t1 t2
+                                                    then Just (t1, t2)
+                                                    else Nothing)
+                                            (toFins (index t1 adjMat)))
+                             (allFinsList nTok)
+                 gluingMat : Vect nTok (BitMask nTok) =
+                   foldl (\m, (t1, t2) => updateAt t1 (\cur => union cur (singleton t2)) m)
+                         emptyGlue
+                         mergingPairs
+             in case mergingPairs of
                   [] =>
-                    Left (map (\(t1, t2) => LexicalMergeConflict (MkTokId t1) (MkTokId t2)) mergingPairs)
+                    Right (MkLexCert (not (isNil allSkips)) False emittedToks subMat allSkips [] [] [] gluingMat)
+                  (_ :: _) =>
+                    -- Check Universal Separator Theorem over live skip tokens.
+                    let leftSafe =
+                          filter (\sk => all (\(t1, _) => not (tokensCanMerge dfa t1 sk)) mergingPairs) allSkips
+                        rightSafe =
+                          filter (\sk => all (\(_, t2) => not (tokensCanMerge dfa sk t2)) mergingPairs) allSkips
+                        universal =
+                          filter (\sk => all (\(t1, t2) => not (tokensCanMerge dfa t1 sk) &&
+                                                           not (tokensCanMerge dfa sk t2)) mergingPairs) allSkips
+                    in case universal of
+                         (_ :: _) =>
+                           Right (MkLexCert False True emittedToks subMat allSkips universal leftSafe rightSafe gluingMat)
+                         [] =>
+                           Left (map (\(t1, t2) => LexicalMergeConflict (MkTokId t1) (MkTokId t2)) mergingPairs)
 
 --------------------------------------------------------------------------------
--- Symbolic Lark Grammar IR (`SymExpr`, `LarkDoc`)
+-- Pure Binary-Split Loop & Persistent AVL Map for O(N log N) Lowering/Dedup
+--------------------------------------------------------------------------------
+
+whilePureEmit : (bits : Nat) -> st -> (st -> Either res st) -> Either res st
+whilePureEmit Z st step = step st
+whilePureEmit (S b) st step =
+  case whilePureEmit b st step of
+    Left done => Left done
+    Right st1 => whilePureEmit b st1 step
+
+data EmitMap : Type -> Type where
+  EMEmpty : EmitMap a
+  EMNode  : (h : Int) -> (key : Int) -> (val : a) -> (left : EmitMap a) -> (right : EmitMap a) -> EmitMap a
+
+emHeight : EmitMap a -> Int
+emHeight EMEmpty = 0
+emHeight (EMNode h _ _ _ _) = h
+
+emMkNode : Int -> a -> EmitMap a -> EmitMap a -> EmitMap a
+emMkNode k v l r =
+  let hl = emHeight l
+      hr = emHeight r
+      h  = 1 + (if hl >= hr then hl else hr)
+  in EMNode h k v l r
+
+emRotRight : EmitMap a -> EmitMap a
+emRotRight (EMNode _ k v (EMNode _ lk lv ll lr) r) =
+  emMkNode lk lv ll (emMkNode k v lr r)
+emRotRight t = t
+
+emRotLeft : EmitMap a -> EmitMap a
+emRotLeft (EMNode _ k v l (EMNode _ rk rv rl rr)) =
+  emMkNode rk rv (emMkNode k v l rl) rr
+emRotLeft t = t
+
+emBalance : Int -> a -> EmitMap a -> EmitMap a -> EmitMap a
+emBalance k v l r =
+  let bf = emHeight l - emHeight r
+  in if bf > 1
+       then case l of
+              EMNode _ lk lv ll lr =>
+                if emHeight ll >= emHeight lr
+                  then emRotRight (emMkNode k v l r)
+                  else emRotRight (emMkNode k v (emRotLeft l) r)
+              EMEmpty => emMkNode k v l r
+       else if bf < -1
+         then case r of
+                EMNode _ rk rv rl rr =>
+                  if emHeight rr >= emHeight rl
+                    then emRotLeft (emMkNode k v l r)
+                    else emRotLeft (emMkNode k v l (emRotRight r))
+                EMEmpty => emMkNode k v l r
+         else emMkNode k v l r
+
+emLookup : Int -> EmitMap a -> Maybe a
+emLookup _ EMEmpty = Nothing
+emLookup target (EMNode _ k v l r) =
+  if target < k then emLookup target l
+  else if target > k then emLookup target r
+  else Just v
+
+emInsert : Int -> a -> EmitMap a -> EmitMap a
+emInsert k v EMEmpty = EMNode 1 k v EMEmpty EMEmpty
+emInsert k v (EMNode _ nk nv l r) =
+  if k < nk then emBalance nk nv (emInsert k v l) r
+  else if k > nk then emBalance nk nv l (emInsert k v r)
+  else emMkNode k v l r
+
+--------------------------------------------------------------------------------
+-- Symbolic Lark Grammar IR (`SymExpr`, `LarkDoc`, Factoring & Exact Rule Dedup)
 --------------------------------------------------------------------------------
 
 data SymRuleKind
@@ -1166,6 +1323,28 @@ data SymRuleKind
   | KindWsOpt
   | KindWsReq
   | KindRule
+
+Eq SymRuleKind where
+  KindStart == other = case other of
+    KindStart => True
+    KindWsOpt => False
+    KindWsReq => False
+    KindRule  => False
+  KindWsOpt == other = case other of
+    KindWsOpt => True
+    KindStart => False
+    KindWsReq => False
+    KindRule  => False
+  KindWsReq == other = case other of
+    KindWsReq => True
+    KindStart => False
+    KindWsOpt => False
+    KindRule  => False
+  KindRule == other = case other of
+    KindRule  => True
+    KindStart => False
+    KindWsOpt => False
+    KindWsReq => False
 
 data SymExpr : (nTok : Nat) -> Type where
   SEmpty  : SymExpr nTok
@@ -1178,6 +1357,128 @@ data SymExpr : (nTok : Nat) -> Type where
   SStar   : SymExpr nTok -> SymExpr nTok
   SPlus   : SymExpr nTok -> SymExpr nTok
   SOpt    : SymExpr nTok -> SymExpr nTok
+
+mutual
+  eqSymList : List (SymExpr nTok) -> List (SymExpr nTok) -> Bool
+  eqSymList [] [] = True
+  eqSymList [] (_ :: _) = False
+  eqSymList (_ :: _) [] = False
+  eqSymList (x :: xs) (y :: ys) = eqSymExpr x y && eqSymList xs ys
+
+  eqSymExpr : SymExpr nTok -> SymExpr nTok -> Bool
+  eqSymExpr SEmpty other = case other of
+    SEmpty    => True
+    SRule _   => False
+    STerm _   => False
+    SWsOpt    => False
+    SWsReq    => False
+    SSeq _    => False
+    SAlt _    => False
+    SStar _   => False
+    SPlus _   => False
+    SOpt _    => False
+  eqSymExpr (SRule a) other = case other of
+    SRule b   => a == b
+    SEmpty    => False
+    STerm _   => False
+    SWsOpt    => False
+    SWsReq    => False
+    SSeq _    => False
+    SAlt _    => False
+    SStar _   => False
+    SPlus _   => False
+    SOpt _    => False
+  eqSymExpr (STerm a) other = case other of
+    STerm b   => a == b
+    SEmpty    => False
+    SRule _   => False
+    SWsOpt    => False
+    SWsReq    => False
+    SSeq _    => False
+    SAlt _    => False
+    SStar _   => False
+    SPlus _   => False
+    SOpt _    => False
+  eqSymExpr SWsOpt other = case other of
+    SWsOpt    => True
+    SEmpty    => False
+    SRule _   => False
+    STerm _   => False
+    SWsReq    => False
+    SSeq _    => False
+    SAlt _    => False
+    SStar _   => False
+    SPlus _   => False
+    SOpt _    => False
+  eqSymExpr SWsReq other = case other of
+    SWsReq    => True
+    SEmpty    => False
+    SRule _   => False
+    STerm _   => False
+    SWsOpt    => False
+    SSeq _    => False
+    SAlt _    => False
+    SStar _   => False
+    SPlus _   => False
+    SOpt _    => False
+  eqSymExpr (SSeq a) other = case other of
+    SSeq b    => eqSymList a b
+    SEmpty    => False
+    SRule _   => False
+    STerm _   => False
+    SWsOpt    => False
+    SWsReq    => False
+    SAlt _    => False
+    SStar _   => False
+    SPlus _   => False
+    SOpt _    => False
+  eqSymExpr (SAlt a) other = case other of
+    SAlt b    => eqSymList a b
+    SEmpty    => False
+    SRule _   => False
+    STerm _   => False
+    SWsOpt    => False
+    SWsReq    => False
+    SSeq _    => False
+    SStar _   => False
+    SPlus _   => False
+    SOpt _    => False
+  eqSymExpr (SStar a) other = case other of
+    SStar b   => eqSymExpr a b
+    SEmpty    => False
+    SRule _   => False
+    STerm _   => False
+    SWsOpt    => False
+    SWsReq    => False
+    SSeq _    => False
+    SAlt _    => False
+    SPlus _   => False
+    SOpt _    => False
+  eqSymExpr (SPlus a) other = case other of
+    SPlus b   => eqSymExpr a b
+    SEmpty    => False
+    SRule _   => False
+    STerm _   => False
+    SWsOpt    => False
+    SWsReq    => False
+    SSeq _    => False
+    SAlt _    => False
+    SStar _   => False
+    SOpt _    => False
+  eqSymExpr (SOpt a) other = case other of
+    SOpt b    => eqSymExpr a b
+    SEmpty    => False
+    SRule _   => False
+    STerm _   => False
+    SWsOpt    => False
+    SWsReq    => False
+    SSeq _    => False
+    SAlt _    => False
+    SStar _   => False
+    SPlus _   => False
+
+Eq (SymExpr nTok) where
+  (==) = eqSymExpr
 
 mutual
   pushFlatExpr : SymExpr nTok -> SnocList (SymExpr nTok) -> SnocList (SymExpr nTok)
@@ -1208,10 +1509,119 @@ symAlt []  = SEmpty
 symAlt [x] = x
 symAlt xs  = SAlt xs
 
+asSeqList : SymExpr nTok -> List (SymExpr nTok)
+asSeqList SEmpty      = []
+asSeqList (SSeq xs)   = xs
+asSeqList x@(SRule _) = [x]
+asSeqList x@(STerm _) = [x]
+asSeqList x@SWsOpt    = [x]
+asSeqList x@SWsReq    = [x]
+asSeqList x@(SAlt _)  = [x]
+asSeqList x@(SStar _) = [x]
+asSeqList x@(SPlus _) = [x]
+asSeqList x@(SOpt _)  = [x]
+
+dedupExprs : List (SymExpr nTok) -> SnocList (SymExpr nTok) -> List (SymExpr nTok)
+dedupExprs [] acc = acc <>> []
+dedupExprs (e :: es) acc =
+  if any (\x => eqSymExpr x e) (acc <>> [])
+    then dedupExprs es acc
+    else dedupExprs es (acc :< e)
+
+commonPrefixTwo : List (SymExpr nTok) -> List (SymExpr nTok) -> List (SymExpr nTok)
+commonPrefixTwo [] _ = []
+commonPrefixTwo _ [] = []
+commonPrefixTwo (x :: xs) (y :: ys) =
+  if eqSymExpr x y then x :: commonPrefixTwo xs ys else []
+
+commonPrefixAll : List (List (SymExpr nTok)) -> List (SymExpr nTok)
+commonPrefixAll [] = []
+commonPrefixAll (x :: xs) = foldl commonPrefixTwo x xs
+
+dropN : Nat -> List a -> List a
+dropN Z xs = xs
+dropN _ [] = []
+dropN (S k) (_ :: xs) = dropN k xs
+
+insertHeadGroup : SymExpr nTok -> List (SymExpr nTok) ->
+                  List (SymExpr nTok, List (List (SymExpr nTok))) ->
+                  List (SymExpr nTok, List (List (SymExpr nTok)))
+insertHeadGroup hd tl [] = [(hd, [tl])]
+insertHeadGroup hd tl ((k, tls) :: rest) =
+  if eqSymExpr k hd
+    then (k, tls ++ [tl]) :: rest
+    else (k, tls) :: insertHeadGroup hd tl rest
+
+groupByHead : List (List (SymExpr nTok)) ->
+              List (SymExpr nTok, List (List (SymExpr nTok))) ->
+              List (SymExpr nTok, List (List (SymExpr nTok)))
+groupByHead [] acc = acc
+groupByHead ([] :: rest) acc = groupByHead rest acc
+groupByHead ((h :: tl) :: rest) acc = groupByHead rest (insertHeadGroup h tl acc)
+
+factorSeqs : Nat -> List (List (SymExpr nTok)) -> SymExpr nTok
+factorSeqs _ [] = SEmpty
+factorSeqs _ [s] = symSeq s
+factorSeqs Z seqs = symAlt (map symSeq seqs)
+factorSeqs (S fuel) seqs =
+  let pref = commonPrefixAll seqs
+      prefLen = length pref
+      rems = map (dropN prefLen) seqs
+      revRems = map reverse rems
+      revSuf = commonPrefixAll revRems
+      sufLen = length revSuf
+      suf = reverse revSuf
+      mids = map (reverse . dropN sufLen) revRems
+      hasEmpty = any isNil mids
+      neMids = filter (not . isNil) mids
+      groups = groupByHead neMids []
+      groupExprs = map (\(hd, tls) =>
+                          case tls of
+                            [t] => symSeq (hd :: t)
+                            _   => symSeq [hd, factorSeqs fuel tls])
+                       groups
+      -- Pull any common suffix that emerged after head-grouping (e.g. `T_MID (ws R1 | sp R2)`).
+      (midExpr, postSuf) =
+        case groupExprs of
+          [] => (SEmpty, the (List (SymExpr nTok)) [])
+          [g0] => (if hasEmpty then SOpt g0 else g0, [])
+          (_ :: _ :: _) =>
+            let gSeqs = map asSeqList groupExprs
+                revGs = map reverse gSeqs
+                revPS = commonPrefixAll revGs
+                psLen = length revPS
+            in if psLen == 0 then
+                 (if hasEmpty then SOpt (symAlt groupExprs) else symAlt groupExprs, [])
+               else
+                 let ps = reverse revPS
+                     trimmed = map (\r => symSeq (reverse (dropN psLen r))) revGs
+                     trHasEmp = hasEmpty || any (\e => eqSymExpr e SEmpty) trimmed
+                     trNe = filter (\e => not (eqSymExpr e SEmpty)) trimmed
+                     core = case trNe of
+                              [] => SEmpty
+                              (_ :: _) => if trHasEmp then SOpt (symAlt trNe) else symAlt trNe
+                 in (core, ps)
+  in symSeq (pref ++ (midExpr :: postSuf) ++ suf)
+
+||| Factor common prefix, common suffix, and leading groups across multiple
+||| gluing-split expansions of a single `FlatBranch` into one compact `SymExpr`.
+factorExprs : List (SymExpr nTok) -> SymExpr nTok
+factorExprs raw =
+  case dedupExprs raw [<] of
+    []  => SEmpty
+    [e] => e
+    es  =>
+      let seqs = map asSeqList es
+          maxL = foldl (\m, s => max m (length s)) 0 seqs
+      in factorSeqs (S (S maxL)) seqs
+
 record SymBranch (nTok : Nat) where
   constructor MkSymBranch
   expr       : SymExpr nTok
   origTarget : Maybe (Nat, Nat) -- Just (origRule, origBranch) for real grammar branches
+
+Eq (SymBranch nTok) where
+  a == b = eqSymExpr a.expr b.expr && a.origTarget == b.origTarget
 
 record SymRuleDef (nTok : Nat) where
   constructor MkSymRuleDef
@@ -1221,6 +1631,150 @@ record SymRuleDef (nTok : Nat) where
   stateSuffix  : Maybe Nat
   tagSuffix    : String
   branches     : List (SymBranch nTok)
+
+mutual
+  rewriteSymList : (Nat -> Nat) -> List (SymExpr nTok) -> List (SymExpr nTok)
+  rewriteSymList _ [] = []
+  rewriteSymList f (x :: xs) = rewriteSymExpr f x :: rewriteSymList f xs
+
+  rewriteSymExpr : (Nat -> Nat) -> SymExpr nTok -> SymExpr nTok
+  rewriteSymExpr _ SEmpty      = SEmpty
+  rewriteSymExpr f (SRule rid) = SRule (f rid)
+  rewriteSymExpr _ (STerm t)   = STerm t
+  rewriteSymExpr _ SWsOpt      = SWsOpt
+  rewriteSymExpr _ SWsReq      = SWsReq
+  rewriteSymExpr f (SSeq xs)   = SSeq (rewriteSymList f xs)
+  rewriteSymExpr f (SAlt xs)   = SAlt (rewriteSymList f xs)
+  rewriteSymExpr f (SStar x)   = SStar (rewriteSymExpr f x)
+  rewriteSymExpr f (SPlus x)   = SPlus (rewriteSymExpr f x)
+  rewriteSymExpr f (SOpt x)    = SOpt (rewriteSymExpr f x)
+
+hashStep : Int -> Int -> Int
+hashStep h x = prim__and_Int (prim__xor_Int (h * 16777619) x) 0x7fffffff
+
+mutual
+  hashSymList : Int -> List (SymExpr nTok) -> Int
+  hashSymList h [] = h
+  hashSymList h (x :: xs) = hashSymList (hashSymExpr h x) xs
+
+  hashSymExpr : Int -> SymExpr nTok -> Int
+  hashSymExpr h SEmpty      = hashStep h 1
+  hashSymExpr h (SRule rid) = hashStep (hashStep h 2) (cast rid)
+  hashSymExpr h (STerm t)   = hashStep (hashStep h 3) (cast (finToNat t))
+  hashSymExpr h SWsOpt      = hashStep h 4
+  hashSymExpr h SWsReq      = hashStep h 5
+  hashSymExpr h (SSeq xs)   = hashSymList (hashStep h 6) xs
+  hashSymExpr h (SAlt xs)   = hashSymList (hashStep h 7) xs
+  hashSymExpr h (SStar x)   = hashSymExpr (hashStep h 8) x
+  hashSymExpr h (SPlus x)   = hashSymExpr (hashStep h 9) x
+  hashSymExpr h (SOpt x)    = hashSymExpr (hashStep h 10) x
+
+hashSymBranches : Int -> List (SymBranch nTok) -> Int
+hashSymBranches h [] = h
+hashSymBranches h (b :: bs) =
+  let h1 = hashSymExpr (hashStep h 17) b.expr
+      h2 = case b.origTarget of
+             Nothing       => hashStep h1 19
+             Just (r, br)  => hashStep (hashStep (hashStep h1 23) (cast r)) (cast br)
+  in hashSymBranches h2 bs
+
+data RulePartKey : (nTok : Nat) -> Type where
+  RPKSpecial : Nat -> RulePartKey nTok
+  RPKRule    : (oldCls : Nat) -> (origRule : Nat) -> (branches : List (SymBranch nTok)) -> RulePartKey nTok
+
+Eq (RulePartKey nTok) where
+  RPKSpecial a == other = case other of
+    RPKSpecial b => a == b
+    RPKRule _ _ _ => False
+  RPKRule c1 r1 b1 == other = case other of
+    RPKRule c2 r2 b2 => c1 == c2 && r1 == r2 && b1 == b2
+    RPKSpecial _ => False
+
+hashRulePartKey : RulePartKey nTok -> Int
+hashRulePartKey (RPKSpecial rid) = hashStep 216613626 (cast rid)
+hashRulePartKey (RPKRule c r brs) =
+  hashSymBranches (hashStep (hashStep 5381 (cast c)) (cast r)) brs
+
+lookupPartBucket : RulePartKey nTok -> List (RulePartKey nTok, Nat) -> Maybe Nat
+lookupPartBucket _ [] = Nothing
+lookupPartBucket k ((k0, cid) :: rest) = if k == k0 then Just cid else lookupPartBucket k rest
+
+||| Exact Moore partition-refinement deduplication of bisimilar `KindRule`
+||| definitions preserving `(origRule, origTarget)` on every branch and 100%
+||| exact `LarkTapeMap` derivation bijection.
+dedupSymRules : List (SymRuleDef nTok) -> List (SymRuleDef nTok)
+dedupSymRules rules =
+  let (initMap, initCnt) = initPartition rules EMEmpty 1
+      finalClsMap = case whilePureEmit 14 (initMap, initCnt) refineStep of
+                      Left m       => m
+                      Right (m, _) => m
+      canonByClass = buildCanonByClass rules finalClsMap EMEmpty
+      remapId : Nat -> Nat = \rid =>
+        case emLookup (cast rid) finalClsMap of
+          Nothing => rid
+          Just cid => fromMaybe rid (emLookup (cast cid) canonByClass)
+  in mapMaybe (keepAndRewrite finalClsMap canonByClass remapId) rules
+  where
+    initPartition : List (SymRuleDef nTok) -> EmitMap Nat -> Nat -> (EmitMap Nat, Nat)
+    initPartition [] mp nextC = (mp, nextC)
+    initPartition (r :: rs) mp nextC =
+      case r.kind of
+        KindRule  => initPartition rs (emInsert (cast r.id) 0 mp) nextC
+        KindStart => initPartition rs (emInsert (cast r.id) nextC mp) (S nextC)
+        KindWsOpt => initPartition rs (emInsert (cast r.id) nextC mp) (S nextC)
+        KindWsReq => initPartition rs (emInsert (cast r.id) nextC mp) (S nextC)
+
+    assignClasses : EmitMap Nat ->
+                    List (SymRuleDef nTok) ->
+                    EmitMap (List (RulePartKey nTok, Nat)) ->
+                    EmitMap Nat ->
+                    Nat ->
+                    (EmitMap Nat, Nat)
+    assignClasses _ [] _ newMap nextC = (newMap, nextC)
+    assignClasses oldMap (r :: rs) buckets newMap nextC =
+      let oldCls = fromMaybe 0 (emLookup (cast r.id) oldMap)
+          key : RulePartKey nTok =
+            case r.kind of
+              KindStart => RPKSpecial r.id
+              KindWsOpt => RPKSpecial r.id
+              KindWsReq => RPKSpecial r.id
+              KindRule  =>
+                let clsOf : Nat -> Nat = \rid => fromMaybe 0 (emLookup (cast rid) oldMap)
+                    rewBrs = map (\b => MkSymBranch (rewriteSymExpr clsOf b.expr) b.origTarget) r.branches
+                in RPKRule oldCls r.origRule rewBrs
+          h = hashRulePartKey key
+          bList = fromMaybe [] (emLookup h buckets)
+      in case lookupPartBucket key bList of
+           Just cid =>
+             assignClasses oldMap rs buckets (emInsert (cast r.id) cid newMap) nextC
+           Nothing =>
+             let buckets1 = emInsert h ((key, nextC) :: bList) buckets
+                 newMap1  = emInsert (cast r.id) nextC newMap
+             in assignClasses oldMap rs buckets1 newMap1 (S nextC)
+
+    refineStep : (EmitMap Nat, Nat) -> Either (EmitMap Nat) (EmitMap Nat, Nat)
+    refineStep (oldMap, oldCnt) =
+      let (newMap, newCnt) = assignClasses oldMap rules EMEmpty EMEmpty 0
+      in if newCnt == oldCnt then Left newMap else Right (newMap, newCnt)
+
+    buildCanonByClass : List (SymRuleDef nTok) -> EmitMap Nat -> EmitMap Nat -> EmitMap Nat
+    buildCanonByClass [] _ acc = acc
+    buildCanonByClass (r :: rs) clsMap acc =
+      let cid = fromMaybe 0 (emLookup (cast r.id) clsMap)
+      in case emLookup (cast cid) acc of
+           Just _  => buildCanonByClass rs clsMap acc
+           Nothing => buildCanonByClass rs clsMap (emInsert (cast cid) r.id acc)
+
+    keepAndRewrite : EmitMap Nat -> EmitMap Nat -> (Nat -> Nat) ->
+                     SymRuleDef nTok -> Maybe (SymRuleDef nTok)
+    keepAndRewrite clsMap canonByClass remapId r =
+      let cid = fromMaybe 0 (emLookup (cast r.id) clsMap)
+          canonId = fromMaybe r.id (emLookup (cast cid) canonByClass)
+      in if r.id /= canonId
+           then Nothing
+           else
+             let brs1 = map (\b => MkSymBranch (rewriteSymExpr remapId b.expr) b.origTarget) r.branches
+             in Just (MkSymRuleDef r.id r.kind r.origRule r.stateSuffix r.tagSuffix brs1)
 
 record SymTermDef (nTok : Nat) where
   constructor MkSymTermDef
@@ -1236,8 +1790,17 @@ record LarkDoc (nTok : Nat) where
   explicitSepMode : Bool
 
 --------------------------------------------------------------------------------
--- Gluing-Class Specialization Table (Exact when <= 4 Left/Right Classes)
+-- Subset-Mask Gluing-Class Specialization Table (Exact when <= 7 Classes/Side)
 --------------------------------------------------------------------------------
+
+clsBit : Nat -> Bits8
+clsBit c = prim__shl_Bits8 1 (cast c)
+
+hasClsBit : Bits8 -> Nat -> Bool
+hasClsBit m c = prim__and_Bits8 m (clsBit c) /= 0
+
+maskAllows : Bits8 -> Nat -> Bool
+maskAllows m c = m == 0 || hasClsBit m c
 
 record GlueTable (nTok, nSt : Nat) where
   constructor MkGlueTable
@@ -1246,7 +1809,7 @@ record GlueTable (nTok, nSt : Nat) where
   leftCls   : Vect nTok Nat
   rightCls  : Vect nTok Nat
   clsGlues  : List (Nat, Nat)
-  pairMask  : Vect nSt Bits32
+  pairMask  : Vect nSt Bits64
 
 findMaskClass : BitMask nTok -> List (BitMask nTok, Nat) -> Maybe Nat
 findMaskClass _ [] = Nothing
@@ -1267,7 +1830,7 @@ buildSideClasses {nTok} sigs = go (allFinsList nTok) 0 [] (replicate nTok 0)
                   Just cid => go ts cnt table (replaceAt t cid clsV)
                   Nothing =>
                     let nextC = S cnt
-                    in if nextC > 4 then Nothing
+                    in if nextC > 7 then Nothing
                        else go ts nextC ((sig, nextC) :: table) (replaceAt t nextC clsV)
 
 transposeMasks : {nTok : Nat} -> Vect nTok (BitMask nTok) -> Vect nTok (BitMask nTok)
@@ -1278,19 +1841,19 @@ transposeMasks {nTok} mat =
         (replicate nTok (emptyMask {n = nTok}))
         (allFinsList nTok)
 
-glueBit : Nat -> Nat -> Nat -> Bits32
-glueBit lStride f l = prim__shl_Bits32 1 (cast (f * lStride + l))
+glueBit : Nat -> Nat -> Nat -> Bits64
+glueBit lStride f l = prim__shl_Bits64 1 (cast (f * lStride + l))
 
-glueMaskHas : Nat -> Bits32 -> Nat -> Nat -> Bool
-glueMaskHas lStride m f l = prim__and_Bits32 m (glueBit lStride f l) /= 0
+glueMaskHas : Nat -> Bits64 -> Nat -> Nat -> Bool
+glueMaskHas lStride m f l = prim__and_Bits64 m (glueBit lStride f l) /= 0
 
-combinePairMasks : Nat -> Nat -> Bits32 -> Bits32 -> Bits32
+combinePairMasks : Nat -> Nat -> Bits64 -> Bits64 -> Bits64
 combinePairMasks rStride lStride m1 m2 =
   if m1 == 0 || m2 == 0 then 0
   else
     let fList = filter (\f => any (\l => glueMaskHas lStride m1 f l) (natRange lStride)) (natRange rStride)
         lList = filter (\l => any (\f => glueMaskHas lStride m2 f l) (natRange rStride)) (natRange lStride)
-    in foldl (\acc, f => foldl (\a1, l => prim__or_Bits32 a1 (glueBit lStride f l)) acc lList) 0 fList
+    in foldl (\acc, f => foldl (\a1, l => prim__or_Bits64 a1 (glueBit lStride f l)) acc lList) 0 fList
   where
     natRange : Nat -> List Nat
     natRange Z = []
@@ -1324,11 +1887,11 @@ buildGlueTable {nTok} g nullVec gluingMat =
                                                 in if elem pair a1 then a1 else pair :: a1)
                                               acc (index a gluingMat))
                         [] (allFinsList nTok)
-                pmFinal = fixPairMask (S (g.nStates * 32)) lStride rStride leftCls rightCls (replicate g.nStates 0)
+                pmFinal = fixPairMask (S (g.nStates * 64)) lStride rStride leftCls rightCls (replicate g.nStates 0)
             in Just (MkGlueTable nLeft nRight leftCls rightCls clsGlues pmFinal)
   where
-    stepRhs : Nat -> Nat -> Vect nTok Nat -> Vect nTok Nat -> Vect g.nStates Bits32 ->
-              List (FlatSym nTok g.nStates) -> (Bool, Bits32) -> (Bool, Bits32)
+    stepRhs : Nat -> Nat -> Vect nTok Nat -> Vect nTok Nat -> Vect g.nStates Bits64 ->
+              List (FlatSym nTok g.nStates) -> (Bool, Bits64) -> (Bool, Bits64)
     stepRhs _ _ _ _ _ [] acc = acc
     stepRhs lStride rStride leftCls rightCls pm (sym :: rest) (prefEmp, prefNe) =
       case sym of
@@ -1349,8 +1912,8 @@ buildGlueTable {nTok} g nullVec gluingMat =
               nextNe = n1 .|. n2 .|. n3
           in stepRhs lStride rStride leftCls rightCls pm rest (prefEmp && itEmp, nextNe)
 
-    stepState : Nat -> Nat -> Vect nTok Nat -> Vect nTok Nat -> Vect g.nStates Bits32 ->
-                FlatRuleState nTok g.nStates -> Bits32
+    stepState : Nat -> Nat -> Vect nTok Nat -> Vect nTok Nat -> Vect g.nStates Bits64 ->
+                FlatRuleState nTok g.nStates -> Bits64
     stepState lStride rStride leftCls rightCls pm st =
       foldl (\acc, br =>
               let (_, brMask) = stepRhs lStride rStride leftCls rightCls pm br.rhs (True, 0)
@@ -1358,7 +1921,7 @@ buildGlueTable {nTok} g nullVec gluingMat =
             (index (finOf st.stateId) pm) st.branches
 
     fixPairMask : Nat -> Nat -> Nat -> Vect nTok Nat -> Vect nTok Nat ->
-                  Vect g.nStates Bits32 -> Vect g.nStates Bits32
+                  Vect g.nStates Bits64 -> Vect g.nStates Bits64
     fixPairMask Z _ _ _ _ cur = cur
     fixPairMask (S fuel) lStride rStride leftCls rightCls cur =
       let next = map (stepState lStride rStride leftCls rightCls cur) g.states
@@ -1453,16 +2016,24 @@ buildSimpleSymRules g reachOrder =
                     st.branches
       in MkSymRuleDef symId KindRule st.origRule suf "" brs
 
--- Explicit-separator demand-driven BFS builder (exact gluing classes + conservative fallback).
+-- Explicit-separator demand-driven BFS builder (exact subset-mask gluing classes).
+-- `reqF == 0` / `reqL == 0` represent unconstrained first/last gluing classes;
+-- non-zero bitmasks restrict to the exact subset of gluing classes required.
 data SpecKey : (nSt : Nat) -> Type where
-  SpecNE  : (st : Fin nSt) -> (reqF : Maybe Nat) -> (reqL : Maybe Nat) -> SpecKey nSt
+  SpecNE  : (st : Fin nSt) -> (reqF : Bits8) -> (reqL : Bits8) -> SpecKey nSt
   SpecEps : (st : Fin nSt) -> SpecKey nSt
 
 Eq (SpecKey nSt) where
-  SpecNE s1 f1 l1 == SpecNE s2 f2 l2 = s1 == s2 && f1 == f2 && l1 == l2
-  SpecNE _ _ _    == SpecEps _       = False
-  SpecEps _       == SpecNE _ _ _    = False
-  SpecEps s1      == SpecEps s2      = s1 == s2
+  SpecNE s1 f1 l1 == other = case other of
+    SpecNE s2 f2 l2 => s1 == s2 && f1 == f2 && l1 == l2
+    SpecEps _       => False
+  SpecEps s1 == other = case other of
+    SpecEps s2      => s1 == s2
+    SpecNE _ _ _    => False
+
+specKeyBucket : SpecKey nSt -> Int
+specKeyBucket (SpecNE s _ _) = cast (finToNat s) * 2
+specKeyBucket (SpecEps s)    = cast (finToNat s) * 2 + 1
 
 data CleanSym : (nTok, nSt : Nat) -> Type where
   CTok  : Fin nTok -> CleanSym nTok nSt
@@ -1477,10 +2048,11 @@ cleanBranchSyms (SymControl _ :: rs) = cleanBranchSyms rs
 
 record SpecTable (nTok, nSt : Nat) where
   constructor MkSpecTable
-  nextId  : Nat
-  keyMap  : List (SpecKey nSt, Nat)
-  pending : List (Nat, SpecKey nSt)
-  defined : SnocList (SymRuleDef nTok)
+  nextId       : Nat
+  keyMap       : EmitMap (List (SpecKey nSt, Nat))
+  pendingFront : List (Nat, SpecKey nSt)
+  pendingBack  : SnocList (Nat, SpecKey nSt)
+  defined      : SnocList (SymRuleDef nTok)
 
 lookupSpecId : SpecKey nSt -> List (SpecKey nSt, Nat) -> Maybe Nat
 lookupSpecId _ [] = Nothing
@@ -1488,22 +2060,34 @@ lookupSpecId k ((k0, sid) :: rest) = if k == k0 then Just sid else lookupSpecId 
 
 internSpec : SpecKey nSt -> SpecTable nTok nSt -> (Nat, SpecTable nTok nSt)
 internSpec key tbl =
-  case lookupSpecId key tbl.keyMap of
-    Just sid => (sid, tbl)
-    Nothing =>
-      let sid = tbl.nextId
-          tbl' = MkSpecTable (S sid) ((key, sid) :: tbl.keyMap)
-                             (tbl.pending ++ [(sid, key)]) tbl.defined
-      in (sid, tbl')
+  let bIdx = specKeyBucket key
+      bucket = fromMaybe [] (emLookup bIdx tbl.keyMap)
+  in case lookupSpecId key bucket of
+       Just sid => (sid, tbl)
+       Nothing =>
+         let sid = tbl.nextId
+             km1 = emInsert bIdx ((key, sid) :: bucket) tbl.keyMap
+             tbl' = MkSpecTable (S sid) km1 tbl.pendingFront (tbl.pendingBack :< (sid, key)) tbl.defined
+         in (sid, tbl')
 
-maskPairMatches : Nat -> Nat -> Bits32 -> Maybe Nat -> Maybe Nat -> Bool
-maskPairMatches lStride rStride m mF mL =
+popSpecPending : SpecTable nTok nSt -> Maybe ((Nat, SpecKey nSt), SpecTable nTok nSt)
+popSpecPending tbl =
+  case tbl.pendingFront of
+    (x :: xs) =>
+      Just (x, MkSpecTable tbl.nextId tbl.keyMap xs tbl.pendingBack tbl.defined)
+    [] =>
+      case tbl.pendingBack <>> [] of
+        [] => Nothing
+        (x :: xs) =>
+          Just (x, MkSpecTable tbl.nextId tbl.keyMap xs [<] tbl.defined)
+
+maskPairMatches : Nat -> Nat -> Bits64 -> Bits8 -> Bits8 -> Bool
+maskPairMatches lStride rStride m reqF reqL =
   if m == 0 then False
-  else case (mF, mL) of
-         (Nothing, Nothing) => True
-         (Just f, Just l)   => glueMaskHas lStride m f l
-         (Just f, Nothing)  => any (\l => glueMaskHas lStride m f l) (natList lStride)
-         (Nothing, Just l)  => any (\f => glueMaskHas lStride m f l) (natList rStride)
+  else if reqF == 0 && reqL == 0 then True
+  else any (\f => maskAllows reqF f &&
+                  any (\l => maskAllows reqL l && glueMaskHas lStride m f l) (natList lStride))
+           (natList rStride)
   where
     natList : Nat -> List Nat
     natList Z = []
@@ -1558,11 +2142,11 @@ buildExplicitSymRules {nTok} g reachOrder nullVec hasNE firstVec lastVec cert =
       entryNull = index entryFin nullVec
       entryNE   = index entryFin hasNE
       -- Seed start rule (id = 0) and enqueue initial entry spec(s).
-      tbl0 : SpecTable nTok g.nStates = MkSpecTable 1 [] [] [<]
+      tbl0 : SpecTable nTok g.nStates = MkSpecTable 1 EMEmpty [] [<] [<]
       startPair : (List (SymBranch nTok), SpecTable nTok g.nStates)
       startPair =
         if entryNull && entryNE then
-          let (neExpr, t1) = requestSpec mGlue lStride rStride entryFin Nothing Nothing tbl0
+          let (neExpr, t1) = requestSpec mGlue lStride rStride entryFin 0 0 tbl0
               (epExpr, t2) = requestEps entryFin t1
           in (the (List (SymBranch nTok))
                 [ MkSymBranch (symSeq [SWsOpt, neExpr, SWsOpt]) Nothing
@@ -1572,13 +2156,14 @@ buildExplicitSymRules {nTok} g reachOrder nullVec hasNE firstVec lastVec cert =
           let (epExpr, t1) = requestEps entryFin tbl0
           in (the (List (SymBranch nTok)) [MkSymBranch (symSeq [SWsOpt, epExpr]) Nothing], t1)
         else
-          let (neExpr, t1) = requestSpec mGlue lStride rStride entryFin Nothing Nothing tbl0
+          let (neExpr, t1) = requestSpec mGlue lStride rStride entryFin 0 0 tbl0
           in (the (List (SymBranch nTok)) [MkSymBranch (symSeq [SWsOpt, neExpr, SWsOpt]) Nothing], t1)
       startAlts = fst startPair
       tbl1      = snd startPair
       startDef = MkSymRuleDef 0 KindStart (index entryFin g.states).origRule Nothing "" startAlts
-      fuel = S (g.nStates * S rStride * S lStride + g.nStates + 4)
-      tblFinal = drainQueue fuel mGlue lStride rStride origCounts tbl1
+      tblFinal = case whilePureEmit 20 tbl1 (drainStep mGlue lStride rStride origCounts) of
+                   Left done => done
+                   Right cur => cur
       wsOptId = tblFinal.nextId
       wsReqId = S wsOptId
       wsOptDef = MkSymRuleDef wsOptId KindWsOpt g.origRuleCount Nothing ""
@@ -1599,26 +2184,41 @@ buildExplicitSymRules {nTok} g reachOrder nullVec hasNE firstVec lastVec cert =
         go i (S rem) acc = go (S i) rem (acc :< i)
 
     isProdSpec : Maybe (GlueTable nTok g.nStates) -> Nat -> Nat ->
-                 Fin g.nStates -> Maybe Nat -> Maybe Nat -> Bool
+                 Fin g.nStates -> Bits8 -> Bits8 -> Bool
     isProdSpec Nothing _ _ s _ _ = index s hasNE
     isProdSpec (Just gt) lSt rSt s mF mL = maskPairMatches lSt rSt (index s gt.pairMask) mF mL
 
+    reachFirstMask : Nat -> Nat -> Bits64 -> Bits8 -> Bits8
+    reachFirstMask lSt rSt m lMask =
+      foldl (\acc, f =>
+              if any (\l => maskAllows lMask l && glueMaskHas lSt m f l) (natListE lSt)
+                then prim__or_Bits8 acc (clsBit f)
+                else acc)
+            0 (natListE rSt)
+
+    reachLastMask : Nat -> Nat -> Bits64 -> Bits8 -> Bits8
+    reachLastMask lSt rSt m fMask =
+      foldl (\acc, l =>
+              if any (\f => maskAllows fMask f && glueMaskHas lSt m f l) (natListE rSt)
+                then prim__or_Bits8 acc (clsBit l)
+                else acc)
+            0 (natListE lSt)
+
     canonSpec : Maybe (GlueTable nTok g.nStates) -> Nat -> Nat ->
-                Fin g.nStates -> Maybe Nat -> Maybe Nat -> (Maybe Nat, Maybe Nat)
-    canonSpec Nothing _ _ _ _ _ = (Nothing, Nothing)
+                Fin g.nStates -> Bits8 -> Bits8 -> (Bits8, Bits8)
+    canonSpec Nothing _ _ _ _ _ = (0, 0)
     canonSpec (Just gt) lSt rSt s f0 l0 =
       let m = index s gt.pairMask
-          f1 = case f0 of
-                 Nothing => Nothing
-                 Just f =>
-                   if any (\fi => fi /= f && maskPairMatches lSt rSt m (Just fi) l0) (natListE rSt)
-                     then Just f else Nothing
-          l1 = case l0 of
-                 Nothing => Nothing
-                 Just l =>
-                   if any (\li => li /= l && maskPairMatches lSt rSt m f1 (Just li)) (natListE lSt)
-                     then Just l else Nothing
-      in (f1, l1)
+          rF1 = reachFirstMask lSt rSt m l0
+          eF1 = if f0 == 0 then rF1 else prim__and_Bits8 f0 rF1
+          f1  = if eF1 == rF1 then 0 else eF1
+          rL1 = reachLastMask lSt rSt m f1
+          eL1 = if l0 == 0 then rL1 else prim__and_Bits8 l0 rL1
+          l1  = if eL1 == rL1 then 0 else eL1
+          rF2 = reachFirstMask lSt rSt m l1
+          eF2 = if f1 == 0 then rF2 else prim__and_Bits8 f1 rF2
+          f2  = if eF2 == rF2 then 0 else eF2
+      in (f2, l1)
 
     requestEps : Fin g.nStates -> SpecTable nTok g.nStates -> (SymExpr nTok, SpecTable nTok g.nStates)
     requestEps s tbl =
@@ -1626,7 +2226,7 @@ buildExplicitSymRules {nTok} g reachOrder nullVec hasNE firstVec lastVec cert =
       in (SRule sid, tbl1)
 
     requestSpec : Maybe (GlueTable nTok g.nStates) -> Nat -> Nat ->
-                  Fin g.nStates -> Maybe Nat -> Maybe Nat ->
+                  Fin g.nStates -> Bits8 -> Bits8 ->
                   SpecTable nTok g.nStates -> (SymExpr nTok, SpecTable nTok g.nStates)
     requestSpec mGlue lSt rSt s fIn lIn tbl =
       let (fC, lC) = canonSpec mGlue lSt rSt s fIn lIn
@@ -1634,7 +2234,7 @@ buildExplicitSymRules {nTok} g reachOrder nullVec hasNE firstVec lastVec cert =
       in (SRule sid, tbl1)
 
     renderItemSpec : Maybe (GlueTable nTok g.nStates) -> Nat -> Nat ->
-                     CleanSym nTok g.nStates -> Maybe Nat -> Maybe Nat ->
+                     CleanSym nTok g.nStates -> Bits8 -> Bits8 ->
                      SpecTable nTok g.nStates -> (Maybe (SymExpr nTok), SpecTable nTok g.nStates)
     renderItemSpec mGlue lSt rSt (CTok t) mF mL tbl =
       case mGlue of
@@ -1642,13 +2242,9 @@ buildExplicitSymRules {nTok} g reachOrder nullVec hasNE firstVec lastVec cert =
         Just gt =>
           let rc = index t gt.rightCls
               lc = index t gt.leftCls
-              okF = case mF of
-                      Nothing => True
-                      Just f  => rc == f
-              okL = case mL of
-                      Nothing => True
-                      Just l  => lc == l
-          in if okF && okL then (Just (STerm t), tbl) else (Nothing, tbl)
+          in if maskAllows mF rc && maskAllows mL lc
+               then (Just (STerm t), tbl)
+               else (Nothing, tbl)
     renderItemSpec mGlue lSt rSt (CCall s) mF mL tbl =
       if not (isProdSpec mGlue lSt rSt s mF mL)
         then (Nothing, tbl)
@@ -1656,27 +2252,43 @@ buildExplicitSymRules {nTok} g reachOrder nullVec hasNE firstVec lastVec cert =
              in (Just e, tbl1)
 
     availClasses : Maybe (GlueTable nTok g.nStates) -> Nat -> Nat ->
-                   CleanSym nTok g.nStates -> Bool -> Maybe Nat -> List Nat
+                   CleanSym nTok g.nStates -> Bool -> Bits8 -> List Nat
     availClasses Nothing _ _ _ _ _ = [0]
     availClasses (Just gt) lSt rSt (CTok t) wantLast fixedOther =
       let rc = index t gt.rightCls
           lc = index t gt.leftCls
       in if wantLast then
-           case fixedOther of
-             Nothing => [lc]
-             Just f  => if rc == f then [lc] else []
+           if maskAllows fixedOther rc then [lc] else []
          else
-           case fixedOther of
-             Nothing => [rc]
-             Just l  => if lc == l then [rc] else []
+           if maskAllows fixedOther lc then [rc] else []
     availClasses (Just gt) lSt rSt (CCall s) wantLast fixedOther =
       let m = index s gt.pairMask
       in if wantLast
-           then filter (\li => maskPairMatches lSt rSt m fixedOther (Just li)) (natListE lSt)
-           else filter (\fi => maskPairMatches lSt rSt m (Just fi) fixedOther) (natListE rSt)
+           then filter (\li => maskPairMatches lSt rSt m fixedOther (clsBit li)) (natListE lSt)
+           else filter (\fi => maskPairMatches lSt rSt m (clsBit fi) fixedOther) (natListE rSt)
 
     classPairGlues : GlueTable nTok g.nStates -> Nat -> Nat -> Bool
     classPairGlues gt cL cR = elem (cL, cR) gt.clsGlues
+
+    -- Partition `availL` into disjoint `(lGroupMask, glueRMask, nonGlueRMask)`
+    -- equivalence groups so classes with identical gluing behavior on `availR`
+    -- share a single rule and at most two branches (`ws` vs `sp`).
+    groupLeftByGlue : GlueTable nTok g.nStates -> List Nat -> List Nat -> List (Bits8, Bits8, Bits8)
+    groupLeftByGlue gt availL availR = go availL []
+      where
+        addToGroup : Bits8 -> Bits8 -> Bits8 -> List (Bits8, Bits8, Bits8) -> List (Bits8, Bits8, Bits8)
+        addToGroup lBit gM ngM [] = [(lBit, gM, ngM)]
+        addToGroup lBit gM ngM ((lm, gm, ngm) :: rest) =
+          if gm == gM && ngm == ngM
+            then (prim__or_Bits8 lm lBit, gm, ngm) :: rest
+            else (lm, gm, ngm) :: addToGroup lBit gM ngM rest
+
+        go : List Nat -> List (Bits8, Bits8, Bits8) -> List (Bits8, Bits8, Bits8)
+        go [] acc = acc
+        go (cL :: ls) acc =
+          let gM = foldl (\a, cR => if classPairGlues gt cL cR then prim__or_Bits8 a (clsBit cR) else a) 0 availR
+              ngM = foldl (\a, cR => if not (classPairGlues gt cL cR) then prim__or_Bits8 a (clsBit cR) else a) 0 availR
+          in go ls (addToGroup (clsBit cL) gM ngM acc)
 
     itemNullable : CleanSym nTok g.nStates -> Bool
     itemNullable (CTok _)  = False
@@ -1688,7 +2300,7 @@ buildExplicitSymRules {nTok} g reachOrder nullVec hasNE firstVec lastVec cert =
 
     -- Linear/quadratic conservative fallback (zero un-enqueued refs, zero dropped branches).
     expandConservative : Maybe (GlueTable nTok g.nStates) -> Nat -> Nat ->
-                         List (CleanSym nTok g.nStates) -> Maybe Nat -> Maybe Nat ->
+                         List (CleanSym nTok g.nStates) -> Bits8 -> Bits8 ->
                          SpecTable nTok g.nStates -> (List (SymExpr nTok), SpecTable nTok g.nStates)
     expandConservative mGlue lSt rSt items targetF targetL tbl0 =
       let n = length items
@@ -1698,11 +2310,9 @@ buildExplicitSymRules {nTok} g reachOrder nullVec hasNE firstVec lastVec cert =
                firstNonNull = findFirstNonNull indexed n
                lastNonNull  = findLastNonNull indexed 0
                maxFirst     = if firstNonNull < n then firstNonNull else minus n 1
-           in case targetL of
-                Nothing =>
-                  foldFirstOnly (S maxFirst) indexed 0 [<] tbl0
-                Just _ =>
-                  foldFirstLast (S maxFirst) indexed lastNonNull 0 [<] tbl0
+           in if targetL == 0
+                then foldFirstOnly (S maxFirst) indexed 0 [<] tbl0
+                else foldFirstLast (S maxFirst) indexed lastNonNull 0 [<] tbl0
       where
         zipNat : Nat -> List a -> List (Nat, a)
         zipNat _ [] = []
@@ -1772,14 +2382,14 @@ buildExplicitSymRules {nTok} g reachOrder nullVec hasNE firstVec lastVec cert =
                    if not cNE then (Nothing, t)
                    else
                      let sep = sepBefore indexed idx minLeft
-                         (neE, t1) = requestSpec mGlue lSt rSt s Nothing Nothing t
+                         (neE, t1) = requestSpec mGlue lSt rSt s 0 0 t
                      in go rs (acc :< symSeq [sep, neE]) t1
                  else if not cNE then
                    let (epE, t1) = requestEps s t
                    in go rs (acc :< epE) t1
                  else
                    let sep = sepBefore indexed idx minLeft
-                       (neE, t1) = requestSpec mGlue lSt rSt s Nothing Nothing t
+                       (neE, t1) = requestSpec mGlue lSt rSt s 0 0 t
                        (epE, t2) = requestEps s t1
                    in go rs (acc :< symAlt [symSeq [sep, neE], epE]) t2
 
@@ -1794,7 +2404,7 @@ buildExplicitSymRules {nTok} g reachOrder nullVec hasNE firstVec lastVec cert =
                   Just fIt =>
                     if not (itemHasNE fIt) then (acc, tbl)
                     else
-                      let (mFirstE, t1) = renderItemSpec mGlue lSt rSt fIt targetF Nothing tbl
+                      let (mFirstE, t1) = renderItemSpec mGlue lSt rSt fIt targetF 0 tbl
                       in case mFirstE of
                            Nothing => (acc, t1)
                            Just firstE =>
@@ -1824,8 +2434,8 @@ buildExplicitSymRules {nTok} g reachOrder nullVec hasNE firstVec lastVec cert =
                                  (postEps, t3) = epsRange indexed (S firstPos) len t2
                              in (acc :< symSeq (preEps ++ (soleE :: postEps)), t3)
                     else
-                      let (mFirstE, t1) = renderItemSpec mGlue lSt rSt fIt targetF Nothing tbl
-                          (mLastE, t2)  = renderItemSpec mGlue lSt rSt lIt Nothing targetL t1
+                      let (mFirstE, t1) = renderItemSpec mGlue lSt rSt fIt targetF 0 tbl
+                          (mLastE, t2)  = renderItemSpec mGlue lSt rSt lIt 0 targetL t1
                       in case (mFirstE, mLastE) of
                            (Just firstE, Just lastE) =>
                              let (preEps, t3)  = epsRange indexed 0 firstPos t2
@@ -1856,9 +2466,9 @@ buildExplicitSymRules {nTok} g reachOrder nullVec hasNE firstVec lastVec cert =
                       in foldLastLoop (minus len minLast) indexed firstPos fIt len minLast acc tbl
           in foldFirstLast rem indexed lastNonNull (S firstPos) acc1 tbl1
 
-    -- Exact slot expansion over gluing classes (capped at 48 alternatives -> conservative fallback).
+    -- Exact subset-mask slot expansion over gluing classes (capped at 48 alternatives -> fallback).
     expandSlotsExact : Maybe (GlueTable nTok g.nStates) -> Nat -> Nat ->
-                       SlotPlan nTok g.nStates -> Maybe Nat -> Maybe Nat ->
+                       SlotPlan nTok g.nStates -> Bits8 -> Bits8 ->
                        SpecTable nTok g.nStates -> (Maybe (List (SymExpr nTok)), SpecTable nTok g.nStates)
     expandSlotsExact mGlue lSt rSt plan targetF targetL tbl0 =
       case plan.slots of
@@ -1878,7 +2488,7 @@ buildExplicitSymRules {nTok} g reachOrder nullVec hasNE firstVec lastVec cert =
         expandUnspecialized : NonEmptySlot nTok g.nStates -> List (NonEmptySlot nTok g.nStates) ->
                               SpecTable nTok g.nStates -> (Maybe (List (SymExpr nTok)), SpecTable nTok g.nStates)
         expandUnspecialized firstSlot restSlots tbl =
-          let (mR0, t1) = renderItemSpec Nothing lSt rSt firstSlot.item Nothing Nothing tbl
+          let (mR0, t1) = renderItemSpec Nothing lSt rSt firstSlot.item 0 0 tbl
           in case mR0 of
                Nothing => (Just [], t1)
                Just r0 => go firstSlot.item restSlots (firstSlot.leadingEps ++ [r0]) t1
@@ -1891,7 +2501,7 @@ buildExplicitSymRules {nTok} g reachOrder nullVec hasNE firstVec lastVec cert =
               let sep = if pairMasksGlue cert.gluingMat (symLastMask lastVec prevItem)
                                          (symFirstMask cert.gluingMat firstVec cur.item)
                           then SWsReq else SWsOpt
-                  (mR, t1) = renderItemSpec Nothing lSt rSt cur.item Nothing Nothing t
+                  (mR, t1) = renderItemSpec Nothing lSt rSt cur.item 0 0 t
               in case mR of
                    Nothing => (Just [], t1)
                    Just r  => go cur.item more (parts ++ (sep :: cur.leadingEps) ++ [r]) t1
@@ -1900,7 +2510,7 @@ buildExplicitSymRules {nTok} g reachOrder nullVec hasNE firstVec lastVec cert =
                    GlueTable nTok g.nStates ->
                    NonEmptySlot nTok g.nStates ->
                    List (NonEmptySlot nTok g.nStates) ->
-                   Maybe Nat ->
+                   Bits8 ->
                    List (SymExpr nTok) ->
                    SnocList (SymExpr nTok) ->
                    SpecTable nTok g.nStates ->
@@ -1916,49 +2526,45 @@ buildExplicitSymRules {nTok} g reachOrder nullVec hasNE firstVec lastVec cert =
         dfsExact (S fuel) gt cur (nxt :: afterNxt) fixedF accParts out tbl =
           let nextFixedL = case afterNxt of
                              []       => targetL
-                             (_ :: _) => Nothing
+                             (_ :: _) => 0
               availL = availClasses (Just gt) lSt rSt cur.item True fixedF
               availR = availClasses (Just gt) lSt rSt nxt.item False nextFixedL
           in if isNil availL || isNil availR then (True, out, tbl)
              else
-               let anyG  = any (\cL => any (\cR => classPairGlues gt cL cR) availR) availL
-                   anyNG = any (\cL => any (\cR => not (classPairGlues gt cL cR)) availR) availL
-               in if not anyG || not anyNG then
-                    let (mR, t1) = renderItemSpec (Just gt) lSt rSt cur.item fixedF Nothing tbl
-                    in case mR of
-                         Nothing => (True, out, t1)
-                         Just r  =>
-                           let sep = if anyG then SWsReq else SWsOpt
-                           in dfsExact fuel gt nxt afterNxt Nothing (accParts ++ (r :: sep :: nxt.leadingEps)) out t1
-                  else
-                    loopLeft availL availR out tbl
+               let groups = groupLeftByGlue gt availL availR
+               in case groups of
+                    [] => (True, out, tbl)
+                    [(_, gMask, ngMask)] =>
+                      -- All reachable last-classes of `cur` share identical gluing against `nxt`:
+                      -- zero left-splitting on `cur`!
+                      emitGroup 0 gMask ngMask out tbl
+                    (_ :: _ :: _) =>
+                      loopGroups groups out tbl
           where
-            loopRight : Nat -> SymExpr nTok -> List Nat ->
+            emitGroup : Bits8 -> Bits8 -> Bits8 ->
                         SnocList (SymExpr nTok) -> SpecTable nTok g.nStates ->
                         (Bool, SnocList (SymExpr nTok), SpecTable nTok g.nStates)
-            loopRight _ _ [] o t = (True, o, t)
-            loopRight cL rExpr (cR :: rs) o t =
-              let sep = if classPairGlues gt cL cR then SWsReq else SWsOpt
-                  (ok, o1, t1) = dfsExact fuel gt nxt afterNxt (Just cR) (accParts ++ (rExpr :: sep :: nxt.leadingEps)) o t
-              in if not ok then (False, o1, t1) else loopRight cL rExpr rs o1 t1
-
-            loopLeft : List Nat -> List Nat ->
-                       SnocList (SymExpr nTok) -> SpecTable nTok g.nStates ->
-                       (Bool, SnocList (SymExpr nTok), SpecTable nTok g.nStates)
-            loopLeft [] _ o t = (True, o, t)
-            loopLeft (cL :: ls) availR o t =
-              let cG  = any (\cR => classPairGlues gt cL cR) availR
-                  cNG = any (\cR => not (classPairGlues gt cL cR)) availR
-                  (mR, t1) = renderItemSpec (Just gt) lSt rSt cur.item fixedF (Just cL) t
+            emitGroup reqL gMask ngMask o t =
+              let (mR, t1) = renderItemSpec (Just gt) lSt rSt cur.item fixedF reqL t
               in case mR of
-                   Nothing => loopLeft ls availR o t1
+                   Nothing => (True, o, t1)
                    Just r  =>
-                     let (ok, o1, t2) =
-                           if not cG || not cNG then
-                             let sep = if cG then SWsReq else SWsOpt
-                             in dfsExact fuel gt nxt afterNxt Nothing (accParts ++ (r :: sep :: nxt.leadingEps)) o t1
-                           else loopRight cL r availR o t1
-                     in if not ok then (False, o1, t2) else loopLeft ls availR o1 t2
+                     if gMask == 0 then
+                       dfsExact fuel gt nxt afterNxt 0 (accParts ++ (r :: SWsOpt :: nxt.leadingEps)) o t1
+                     else if ngMask == 0 then
+                       dfsExact fuel gt nxt afterNxt 0 (accParts ++ (r :: SWsReq :: nxt.leadingEps)) o t1
+                     else
+                       let (ok1, o1, t2) = dfsExact fuel gt nxt afterNxt ngMask (accParts ++ (r :: SWsOpt :: nxt.leadingEps)) o t1
+                       in if not ok1 then (False, o1, t2)
+                          else dfsExact fuel gt nxt afterNxt gMask (accParts ++ (r :: SWsReq :: nxt.leadingEps)) o1 t2
+
+            loopGroups : List (Bits8, Bits8, Bits8) ->
+                         SnocList (SymExpr nTok) -> SpecTable nTok g.nStates ->
+                         (Bool, SnocList (SymExpr nTok), SpecTable nTok g.nStates)
+            loopGroups [] o t = (True, o, t)
+            loopGroups ((lGrp, gMask, ngMask) :: gs) o t =
+              let (ok, o1, t1) = emitGroup lGrp gMask ngMask o t
+              in if not ok then (False, o1, t1) else loopGroups gs o1 t1
 
     collectSlotPlans : List (CleanSym nTok g.nStates) ->
                        SnocList (NonEmptySlot nTok g.nStates) ->
@@ -1984,7 +2590,7 @@ buildExplicitSymRules {nTok} g reachOrder nullVec hasNE firstVec lastVec cert =
       in (plans1 ++ plans2, t2)
 
     expandBranchNE : Maybe (GlueTable nTok g.nStates) -> Nat -> Nat ->
-                     List (CleanSym nTok g.nStates) -> Maybe Nat -> Maybe Nat ->
+                     List (CleanSym nTok g.nStates) -> Bits8 -> Bits8 ->
                      SpecTable nTok g.nStates -> (List (SymExpr nTok), SpecTable nTok g.nStates)
     expandBranchNE mGlue lSt rSt items targetF targetL tbl =
       let mixedCnt = length (filter (\it => itemNullable it && itemHasNE it) items)
@@ -2017,13 +2623,15 @@ buildExplicitSymRules {nTok} g reachOrder nullVec hasNE firstVec lastVec cert =
                in go rs (acc :< epE) t1
 
     expandStateNE : Maybe (GlueTable nTok g.nStates) -> Nat -> Nat ->
-                    List (FlatBranch nTok g.nStates) -> Maybe Nat -> Maybe Nat ->
+                    List (FlatBranch nTok g.nStates) -> Bits8 -> Bits8 ->
                     SnocList (SymBranch nTok) -> SpecTable nTok g.nStates ->
                     (List (SymBranch nTok), SpecTable nTok g.nStates)
     expandStateNE _ _ _ [] _ _ acc tbl = (acc <>> [], tbl)
     expandStateNE mGlue lSt rSt (br :: brs) mF mL acc tbl =
       let (exprs, t1) = expandBranchNE mGlue lSt rSt (cleanBranchSyms br.rhs) mF mL tbl
-          acc1 = foldl (\a, e => a :< MkSymBranch e (Just (br.origRule, br.origBranch))) acc exprs
+          acc1 = case exprs of
+                   [] => acc
+                   es@(_ :: _) => acc :< MkSymBranch (factorExprs es) (Just (br.origRule, br.origBranch))
       in expandStateNE mGlue lSt rSt brs mF mL acc1 t1
 
     expandStateEps : List (FlatBranch nTok g.nStates) ->
@@ -2037,41 +2645,36 @@ buildExplicitSymRules {nTok} g reachOrder nullVec hasNE firstVec lastVec cert =
                    Just e  => acc :< MkSymBranch e (Just (br.origRule, br.origBranch))
       in expandStateEps brs acc1 t1
 
-    tagOfSpec : Fin g.nStates -> Maybe Nat -> Maybe Nat -> String
+    tagOfSpec : Fin g.nStates -> Bits8 -> Bits8 -> String
     tagOfSpec s mF mL =
-      let base = if isMixed s then "__ne" else ""
-          fPart = case mF of
-                    Nothing => ""
-                    Just f  => "__f" ++ show f
-          lPart = case mL of
-                    Nothing => ""
-                    Just l  => "__l" ++ show l
+      let base  = if isMixed s then "_n" else ""
+          fPart = if mF == 0 then "" else "_f" ++ show (cast {to = Nat} mF)
+          lPart = if mL == 0 then "" else "_l" ++ show (cast {to = Nat} mL)
       in base ++ fPart ++ lPart
 
-    drainQueue : Nat -> Maybe (GlueTable nTok g.nStates) -> Nat -> Nat ->
-                 List (Nat, Nat) -> SpecTable nTok g.nStates -> SpecTable nTok g.nStates
-    drainQueue Z _ _ _ _ tbl = tbl
-    drainQueue (S fuel) mGlue lSt rSt origCounts tbl =
-      case tbl.pending of
-        [] => tbl
-        ((symId, key) :: restPending) =>
-          let tbl0 = MkSpecTable tbl.nextId tbl.keyMap restPending tbl.defined
-          in case key of
-               SpecNE s mF mL =>
-                 let st = index s g.states
-                     (brs, tbl1) = expandStateNE mGlue lSt rSt st.branches mF mL [<] tbl0
-                     suf = if origRuleHasMultiple st.origRule origCounts then Just (finToNat s) else Nothing
-                     def = MkSymRuleDef symId KindRule st.origRule suf (tagOfSpec s mF mL) brs
-                     tbl2 = MkSpecTable tbl1.nextId tbl1.keyMap tbl1.pending (tbl1.defined :< def)
-                 in drainQueue fuel mGlue lSt rSt origCounts tbl2
-               SpecEps s =>
-                 let st = index s g.states
-                     (brs, tbl1) = expandStateEps st.branches [<] tbl0
-                     suf = if origRuleHasMultiple st.origRule origCounts then Just (finToNat s) else Nothing
-                     tag = if isMixed s then "__eps" else ""
-                     def = MkSymRuleDef symId KindRule st.origRule suf tag brs
-                     tbl2 = MkSpecTable tbl1.nextId tbl1.keyMap tbl1.pending (tbl1.defined :< def)
-                 in drainQueue fuel mGlue lSt rSt origCounts tbl2
+    drainStep : Maybe (GlueTable nTok g.nStates) -> Nat -> Nat ->
+                List (Nat, Nat) -> SpecTable nTok g.nStates ->
+                Either (SpecTable nTok g.nStates) (SpecTable nTok g.nStates)
+    drainStep mGlue lSt rSt origCounts tbl =
+      case popSpecPending tbl of
+        Nothing => Left tbl
+        Just ((symId, key), tbl0) =>
+          case key of
+            SpecNE s mF mL =>
+              let st = index s g.states
+                  (brs, tbl1) = expandStateNE mGlue lSt rSt st.branches mF mL [<] tbl0
+                  suf = if origRuleHasMultiple st.origRule origCounts then Just (finToNat s) else Nothing
+                  def = MkSymRuleDef symId KindRule st.origRule suf (tagOfSpec s mF mL) brs
+                  tbl2 = MkSpecTable tbl1.nextId tbl1.keyMap tbl1.pendingFront tbl1.pendingBack (tbl1.defined :< def)
+              in Right tbl2
+            SpecEps s =>
+              let st = index s g.states
+                  (brs, tbl1) = expandStateEps st.branches [<] tbl0
+                  suf = if origRuleHasMultiple st.origRule origCounts then Just (finToNat s) else Nothing
+                  tag = if isMixed s then "_e" else ""
+                  def = MkSymRuleDef symId KindRule st.origRule suf tag brs
+                  tbl2 = MkSpecTable tbl1.nextId tbl1.keyMap tbl1.pendingFront tbl1.pendingBack (tbl1.defined :< def)
+              in Right tbl2
 
 --------------------------------------------------------------------------------
 -- Single O(N) Final Formatting Pass (Compact or Readable + Exact `LarkTapeMap`)
@@ -2134,40 +2737,42 @@ joinNonEmptySep sep (x :: xs) =
     let rest = joinNonEmptySep sep xs
     in if rest == "" then x else x ++ sep ++ rest
 
-joinPipeList : List String -> String
-joinPipeList [] = ""
-joinPipeList [x] = x
-joinPipeList (x :: xs) = x ++ " | " ++ joinPipeList xs
+joinPipeSep : String -> List String -> String
+joinPipeSep _ [] = ""
+joinPipeSep _ [x] = x
+joinPipeSep sep (x :: xs) = x ++ sep ++ joinPipeSep sep xs
 
 mutual
-  formatSymList : (Nat -> String) -> (Fin nTok -> String) -> String -> String ->
+  formatSymList : Bool -> (Nat -> String) -> (Fin nTok -> String) -> String -> String ->
                   List (SymExpr nTok) -> List String
-  formatSymList _ _ _ _ [] = []
-  formatSymList rN tN wO wR (e :: es) =
-    formatSymExpr rN tN wO wR e :: formatSymList rN tN wO wR es
+  formatSymList _ _ _ _ _ [] = []
+  formatSymList c rN tN wO wR (e :: es) =
+    formatSymExpr c rN tN wO wR e :: formatSymList c rN tN wO wR es
 
-  formatSymExpr : (Nat -> String) -> (Fin nTok -> String) -> String -> String ->
+  formatSymExpr : Bool -> (Nat -> String) -> (Fin nTok -> String) -> String -> String ->
                   SymExpr nTok -> String
-  formatSymExpr _ _ _ _ SEmpty = ""
-  formatSymExpr ruleNameOf _ _ _ (SRule rid) = ruleNameOf rid
-  formatSymExpr _ termNameOf _ _ (STerm tid) = termNameOf tid
-  formatSymExpr _ _ wsOptName _ SWsOpt = wsOptName
-  formatSymExpr _ _ _ wsReqName SWsReq = wsReqName
-  formatSymExpr ruleNameOf termNameOf wsOptName wsReqName (SSeq parts) =
-    joinNonEmptySep " " (formatSymList ruleNameOf termNameOf wsOptName wsReqName parts)
-  formatSymExpr ruleNameOf termNameOf wsOptName wsReqName (SAlt opts) =
+  formatSymExpr _ _ _ _ _ SEmpty = ""
+  formatSymExpr _ ruleNameOf _ _ _ (SRule rid) = ruleNameOf rid
+  formatSymExpr _ _ termNameOf _ _ (STerm tid) = termNameOf tid
+  formatSymExpr _ _ _ wsOptName _ SWsOpt = wsOptName
+  formatSymExpr _ _ _ _ wsReqName SWsReq = wsReqName
+  formatSymExpr c ruleNameOf termNameOf wsOptName wsReqName (SSeq parts) =
+    joinNonEmptySep " " (formatSymList c ruleNameOf termNameOf wsOptName wsReqName parts)
+  formatSymExpr c ruleNameOf termNameOf wsOptName wsReqName (SAlt opts) =
     case opts of
       []  => ""
-      [x] => formatSymExpr ruleNameOf termNameOf wsOptName wsReqName x
-      xs  => "(" ++ joinPipeList (formatSymList ruleNameOf termNameOf wsOptName wsReqName xs) ++ ")"
-  formatSymExpr ruleNameOf termNameOf wsOptName wsReqName (SStar inner) =
-    let s = formatSymExpr ruleNameOf termNameOf wsOptName wsReqName inner
+      [x] => formatSymExpr c ruleNameOf termNameOf wsOptName wsReqName x
+      xs  =>
+        let sep = if c then "|" else " | "
+        in "(" ++ joinPipeSep sep (formatSymList c ruleNameOf termNameOf wsOptName wsReqName xs) ++ ")"
+  formatSymExpr c ruleNameOf termNameOf wsOptName wsReqName (SStar inner) =
+    let s = formatSymExpr c ruleNameOf termNameOf wsOptName wsReqName inner
     in (if needsRepeatParens inner then "(" ++ s ++ ")" else s) ++ "*"
-  formatSymExpr ruleNameOf termNameOf wsOptName wsReqName (SPlus inner) =
-    let s = formatSymExpr ruleNameOf termNameOf wsOptName wsReqName inner
+  formatSymExpr c ruleNameOf termNameOf wsOptName wsReqName (SPlus inner) =
+    let s = formatSymExpr c ruleNameOf termNameOf wsOptName wsReqName inner
     in (if needsRepeatParens inner then "(" ++ s ++ ")" else s) ++ "+"
-  formatSymExpr ruleNameOf termNameOf wsOptName wsReqName (SOpt inner) =
-    let s = formatSymExpr ruleNameOf termNameOf wsOptName wsReqName inner
+  formatSymExpr c ruleNameOf termNameOf wsOptName wsReqName (SOpt inner) =
+    let s = formatSymExpr c ruleNameOf termNameOf wsOptName wsReqName inner
     in (if needsRepeatParens inner then "(" ++ s ++ ")" else s) ++ "?"
 
 joinLines : List String -> String
@@ -2187,6 +2792,22 @@ trimTrailingSpace s = pack (reverse (dropSpace (reverse (unpack s))))
     dropSpace (' ' :: cs) = dropSpace cs
     dropSpace cs = cs
 
+isAsciiLower : Char -> Bool
+isAsciiLower c = let o = ord c in o >= 0x61 && o <= 0x7a
+
+isAsciiUpper : Char -> Bool
+isAsciiUpper c = let o = ord c in o >= 0x41 && o <= 0x5a
+
+ensureCasePrefix : Bool -> String -> String
+ensureCasePrefix upper s =
+  case unpack s of
+    (c :: _) =>
+      if upper then
+        if isAsciiUpper c then s else "T_" ++ s
+      else
+        if isAsciiLower c then s else "r_" ++ s
+    [] => if upper then "TOK" else "rule"
+
 assignTermNames : {nTok : Nat} -> Bool -> (Fin nTok -> String) ->
                   List (SymTermDef nTok) ->
                   (Vect nTok String, List (String, Nat))
@@ -2197,35 +2818,35 @@ assignTermNames {nTok} compact tokNameFn terms =
          SnocList (String, Nat) -> (Vect nTok String, List (String, Nat))
     go _ [] _ vec acc = (vec, acc <>> [])
     go idx (td :: rest) used vec acc =
-      let base = if compact then "T" ++ show idx else "T_" ++ sanitizeIdent True (tokNameFn td.tokId)
+      let base = if compact then "T" ++ show idx else ensureCasePrefix True (sanitizeIdent True (tokNameFn td.tokId))
           (nm, used1) = allocUniqueIdent base used
       in go (S idx) rest used1 (replaceAt td.tokId nm vec) (acc :< (nm, finToNat td.tokId))
 
 assignRuleNames : Bool -> (Nat -> String) -> Bool -> List (SymRuleDef nTok) ->
-                  (List (Nat, String), String, String, List (String, Nat))
+                  (EmitMap String, String, String, List (String, Nat))
 assignRuleNames compact ruleNameFn explicitSep rules =
   let used0 : List String = ["start"]
       (wsOptName, used1) =
-        if explicitSep then allocUniqueIdent (if compact then "w0" else "ws_opt") used0
+        if explicitSep then allocUniqueIdent (if compact then "w0" else "ws") used0
         else ("", used0)
       (wsReqName, used2) =
-        if explicitSep then allocUniqueIdent (if compact then "w1" else "ws_req") used1
+        if explicitSep then allocUniqueIdent (if compact then "w1" else "sp") used1
         else ("", used1)
-  in go 0 rules used2 wsOptName wsReqName [<] [<]
+  in go 0 rules used2 wsOptName wsReqName EMEmpty [<]
   where
     go : Nat -> List (SymRuleDef nTok) -> List String -> String -> String ->
-         SnocList (Nat, String) -> SnocList (String, Nat) ->
-         (List (Nat, String), String, String, List (String, Nat))
-    go _ [] _ wsOpt wsReq idPairs tapePairs =
-      (idPairs <>> [], wsOpt, wsReq, tapePairs <>> [])
-    go cIdx (r :: rs) used wsOpt wsReq idPairs tapePairs =
+         EmitMap String -> SnocList (String, Nat) ->
+         (EmitMap String, String, String, List (String, Nat))
+    go _ [] _ wsOpt wsReq idMap tapePairs =
+      (idMap, wsOpt, wsReq, tapePairs <>> [])
+    go cIdx (r :: rs) used wsOpt wsReq idMap tapePairs =
       case r.kind of
         KindStart =>
-          go cIdx rs used wsOpt wsReq (idPairs :< (r.id, "start")) (tapePairs :< ("start", r.origRule))
+          go cIdx rs used wsOpt wsReq (emInsert (cast r.id) "start" idMap) (tapePairs :< ("start", r.origRule))
         KindWsOpt =>
-          go cIdx rs used wsOpt wsReq (idPairs :< (r.id, wsOpt)) (tapePairs :< (wsOpt, r.origRule))
+          go cIdx rs used wsOpt wsReq (emInsert (cast r.id) wsOpt idMap) (tapePairs :< (wsOpt, r.origRule))
         KindWsReq =>
-          go cIdx rs used wsOpt wsReq (idPairs :< (r.id, wsReq)) (tapePairs :< (wsReq, r.origRule))
+          go cIdx rs used wsOpt wsReq (emInsert (cast r.id) wsReq idMap) (tapePairs :< (wsReq, r.origRule))
         KindRule =>
           let (nm, used1, nextC) =
                 if compact then
@@ -2234,15 +2855,11 @@ assignRuleNames compact ruleNameFn explicitSep rules =
                 else
                   let stSuf = case r.stateSuffix of
                                 Nothing => ""
-                                Just s  => "__s" ++ show s
-                      base = "r_" ++ sanitizeIdent False (ruleNameFn r.origRule) ++ stSuf ++ r.tagSuffix
+                                Just s  => "_s" ++ show s
+                      base = ensureCasePrefix False (sanitizeIdent False (ruleNameFn r.origRule)) ++ stSuf ++ r.tagSuffix
                       (rn, u1) = allocUniqueIdent base used
                   in (rn, u1, cIdx)
-          in go nextC rs used1 wsOpt wsReq (idPairs :< (r.id, nm)) (tapePairs :< (nm, r.origRule))
-
-lookupNatStr : Nat -> List (Nat, String) -> String
-lookupNatStr _ [] = "r_unknown"
-lookupNatStr k ((k0, v) :: rest) = if k == k0 then v else lookupNatStr k rest
+          in go nextC rs used1 wsOpt wsReq (emInsert (cast r.id) nm idMap) (tapePairs :< (nm, r.origRule))
 
 collectBranchMap : Nat -> List (SymRuleDef nTok) -> SnocList (Nat, Nat, Nat, Nat) ->
                    List (Nat, Nat, Nat, Nat)
@@ -2263,14 +2880,19 @@ collectBranchMap rIdx (r :: rs) acc =
 renderLarkDoc : {nTok : Nat} -> LarkOptions nTok -> LarkDoc nTok -> (String, LarkTapeMap)
 renderLarkDoc opts doc =
   let (termVec, tokIdPairs) = assignTermNames opts.compact opts.tokenNames doc.terms
-      (ruleIdPairs, wsOptName, wsReqName, ruleNamePairs) =
+      (ruleIdMap, wsOptName, wsReqName, ruleNamePairs) =
         assignRuleNames opts.compact opts.ruleNames doc.explicitSepMode doc.rules
-      ruleNameOf : Nat -> String = \rid => lookupNatStr rid ruleIdPairs
+      ruleNameOf : Nat -> String = \rid => fromMaybe "r_unknown" (emLookup (cast rid) ruleIdMap)
       termNameOf : Fin nTok -> String = \tid => index tid termVec
-      fmtExpr = formatSymExpr ruleNameOf termNameOf wsOptName wsReqName
+      fmtExpr = formatSymExpr opts.compact ruleNameOf termNameOf wsOptName wsReqName
       ruleLines = concatMap (renderRule opts.compact ruleNameOf fmtExpr) doc.rules
-      termLines = map (renderTerm termNameOf) doc.terms
-      ignoreLines = map (\t => "%ignore " ++ termNameOf t) doc.ignoreToks
+      termLines = map (renderTerm opts.compact termNameOf) doc.terms
+      ignoreLines =
+        case doc.ignoreToks of
+          [] => []
+          ts@(_ :: _) =>
+            let sep = if opts.compact then "|" else " | "
+            in ["%ignore " ++ joinWithSep sep (map termNameOf ts)]
       sep1 = if not opts.compact && not (isNil termLines) then [""] else []
       sep2 = if not opts.compact && not (isNil ignoreLines) then [""] else []
       allLines = ruleLines ++ sep1 ++ termLines ++ sep2 ++ ignoreLines
@@ -2286,23 +2908,31 @@ renderLarkDoc opts doc =
           alts = map (\b => fmtExpr b.expr) r.branches
       in case alts of
            [] => [nm ++ ":"]
-           [a0] => [if a0 == "" then nm ++ ":" else nm ++ ": " ++ a0]
+           [a0] =>
+             if a0 == "" then [nm ++ ":"]
+             else if compact then [nm ++ ":" ++ a0]
+             else [nm ++ ": " ++ a0]
            (a0 :: aRest@(_ :: _)) =>
              if compact then
-               [trimTrailingSpace (nm ++ ": " ++ joinWithSep " | " (a0 :: aRest))]
+               [trimTrailingSpace (nm ++ ":" ++ joinWithSep "|" (a0 :: aRest))]
              else
-               let headLine = if a0 == "" then nm ++ ":" else nm ++ ": " ++ a0
-                   tailLines = map (\a => if a == "" then "    |" else "    | " ++ a) aRest
-               in headLine :: tailLines
+               let oneLine = trimTrailingSpace (nm ++ ": " ++ joinWithSep " | " (a0 :: aRest))
+               in if strLength oneLine <= 96 then [oneLine]
+                  else
+                    let headLine = if a0 == "" then nm ++ ":" else nm ++ ": " ++ a0
+                        tailLines = map (\a => if a == "" then "  |" else "  | " ++ a) aRest
+                    in headLine :: tailLines
 
-    renderTerm : (Fin nTok -> String) -> SymTermDef nTok -> String
-    renderTerm tNameOf td =
+    renderTerm : Bool -> (Fin nTok -> String) -> SymTermDef nTok -> String
+    renderTerm compact tNameOf td =
       let nm = tNameOf td.tokId
       in case td.subtractToks of
-           [] => nm ++ ": " ++ td.baseText
+           [] => if compact then nm ++ ":" ++ td.baseText else nm ++ ": " ++ td.baseText
            subs@(_ :: _) =>
              let subNames = map tNameOf subs
-             in nm ++ ": " ++ td.baseText ++ " & ~(" ++ joinWithSep " | " subNames ++ ")"
+             in if compact
+                  then nm ++ ":" ++ td.baseText ++ "&~(" ++ joinWithSep "|" subNames ++ ")"
+                  else nm ++ ": " ++ td.baseText ++ " & ~(" ++ joinWithSep " | " subNames ++ ")"
 
 --------------------------------------------------------------------------------
 -- Emitting Terminal Regex Definitions (with Boolean DFA State Elimination)
@@ -2348,13 +2978,13 @@ emitFromFlat : {nTok : Nat} ->
 emitFromFlat opts g analysis dfa rxOf layoutProjected =
   let reachOrder = bfsOrderReachable (\s => stateCallTargetsEmit (index s g.states)) (finOf g.entryState)
       usedParse  = collectUsedParseToks g reachOrder
-  in case certifyLexEquiv g dfa analysis.adjMatrix usedParse of
+  in case certifyLexEquiv opts.gluingStrategy g dfa analysis.adjMatrix usedParse of
        Left probs => Left probs
        Right cert =>
          case buildSymTerms cert rxOf of
            Left probs => Left probs
            Right terms =>
-             let symRules =
+             let rawRules =
                    if not cert.explicitSepMode then
                      buildSimpleSymRules g reachOrder
                    else
@@ -2362,12 +2992,27 @@ emitFromFlat opts g analysis dfa rxOf layoutProjected =
                          lastVec = computeLastVecEmit g analysis.nullableState
                      in buildExplicitSymRules g reachOrder analysis.nullableState hasNE
                                               analysis.firstState lastVec cert
+                 symRules = dedupSymRules rawRules
                  ignoreToks = if cert.useIgnoreDirective then cert.allSkipToks else []
                  doc = MkLarkDoc symRules terms ignoreToks cert.explicitSepMode
                  (grammarText, tapeMap) = renderLarkDoc opts doc
-                 digest = sha256String grammarText
-                 guarantees = MkLarkGuarantees True True True layoutProjected
-             in Right (MkCertifiedLark opts.dialect grammarText digest tapeMap guarantees)
+                 rawBytes = encodeStringUtf8 grammarText
+                 actualBytes = length rawBytes
+                 buildArt : Either (List (LarkProblem (TokId nTok) Nat)) (CertifiedLark nTok)
+                 buildArt =
+                   let digest = sha256Bytes rawBytes
+                       guarantees =
+                         case opts.gluingStrategy of
+                           GluingStrict      => MkLarkGuarantees True  True True  layoutProjected
+                           GluingAllowUnsafe => MkLarkGuarantees False True False layoutProjected
+                       stats = MkLarkStats actualBytes (length tapeMap.ruleIdOfName) (length tapeMap.tokIdOfName)
+                   in Right (MkCertifiedLark opts.dialect grammarText digest tapeMap guarantees stats)
+             in case opts.maxBytes of
+                  Nothing => buildArt
+                  Just lim =>
+                    if actualBytes > lim
+                      then Left [GrammarTooLarge actualBytes lim]
+                      else buildArt
 
 ||| Certify and emit a `Fin`-indexed `VerifiedGrammar` into an unforgeable
 ||| `CertifiedLark` for `OpenAiLark` or `HadalLark`.
@@ -2408,6 +3053,7 @@ mapLarkProblemTok {tok} eq (LexicalMergeConflict (MkTokId a) (MkTokId b)) =
 mapLarkProblemTok {tok} eq (ShadowedConflict (MkTokId a) (MkTokId b)) =
   ShadowedConflict (fromFin {t = tok} (finFromEq eq a)) (fromFin {t = tok} (finFromEq eq b))
 mapLarkProblemTok _ UnrepresentableSelect = UnrepresentableSelect
+mapLarkProblemTok _ (GrammarTooLarge actual limit) = GrammarTooLarge actual limit
 
 ||| Certify and emit a `VerifiedGrammar` over any closed `Finite tok` vocabulary
 ||| into an unforgeable `CertifiedLark` for `OpenAiLark` or `HadalLark`.

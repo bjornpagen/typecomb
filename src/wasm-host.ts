@@ -45,7 +45,7 @@ export type WasmModuleSource = WebAssembly.Module | Uint8Array | ArrayBuffer | U
 
 /** Pinned SHA-256 of the bundled `Typecomb.Wasm.Kernel` IDRC v1 contract section. */
 export const KERNEL_CONTRACT_SHA256 =
-	"cbafd1eaa47318367f845c723009bb911a0c1475d2363ebca2f923ef8c465309"
+	"cf6f479126f419788547ce61af5ff579ea1c2428167f01fc19ba1e85925ef9cb"
 
 const SCALARS: readonly (string | undefined)[] = [
 	"Unit",

@@ -42,10 +42,11 @@ data ParseError : (tok : Type) -> Type where
 ||| Static Lark serialization / lexical-equivalence certification failures.
 public export
 data LarkProblem : (tok : Type) -> (rule : Type) -> Type where
-  LayoutNotProjected   : LarkProblem tok rule
-  LexicalMergeConflict : (leftTok : tok) -> (rightTok : tok) -> LarkProblem tok rule
-  ShadowedConflict     : (shadowed : tok) -> (shadower : tok) -> LarkProblem tok rule
+  LayoutNotProjected    : LarkProblem tok rule
+  LexicalMergeConflict  : (leftTok : tok) -> (rightTok : tok) -> LarkProblem tok rule
+  ShadowedConflict      : (shadowed : tok) -> (shadower : tok) -> LarkProblem tok rule
   UnrepresentableSelect : LarkProblem tok rule
+  GrammarTooLarge       : (actual : Nat) -> (limit : Nat) -> LarkProblem tok rule
 
 ------------------------------------------------------------------------------
 -- Exhaustive Structural Equality (zero wildcard holes on closed sums)
@@ -155,25 +156,35 @@ Eq tok => Eq (ParseError tok) where
 public export
 Eq tok => Eq (LarkProblem tok rule) where
   LayoutNotProjected == other = case other of
-    LayoutNotProjected      => True
+    LayoutNotProjected       => True
     LexicalMergeConflict _ _ => False
-    ShadowedConflict _ _    => False
-    UnrepresentableSelect   => False
+    ShadowedConflict _ _     => False
+    UnrepresentableSelect    => False
+    GrammarTooLarge _ _      => False
   LexicalMergeConflict a1 a2 == other = case other of
     LexicalMergeConflict b1 b2 => a1 == b1 && a2 == b2
     LayoutNotProjected         => False
     ShadowedConflict _ _       => False
     UnrepresentableSelect      => False
+    GrammarTooLarge _ _        => False
   ShadowedConflict a1 a2 == other = case other of
     ShadowedConflict b1 b2     => a1 == b1 && a2 == b2
     LayoutNotProjected         => False
     LexicalMergeConflict _ _   => False
     UnrepresentableSelect      => False
+    GrammarTooLarge _ _        => False
   UnrepresentableSelect == other = case other of
     UnrepresentableSelect      => True
     LayoutNotProjected         => False
     LexicalMergeConflict _ _   => False
     ShadowedConflict _ _       => False
+    GrammarTooLarge _ _        => False
+  GrammarTooLarge a1 l1 == other = case other of
+    GrammarTooLarge a2 l2      => a1 == a2 && l1 == l2
+    LayoutNotProjected         => False
+    LexicalMergeConflict _ _   => False
+    ShadowedConflict _ _       => False
+    UnrepresentableSelect      => False
 
 ------------------------------------------------------------------------------
 -- Outer Boundary Renderers & Show Instances
@@ -247,6 +258,8 @@ renderLarkProblem fmtTok _ (ShadowedConflict a b) =
   "Lark lexical priority conflict: " ++ fmtTok a ++ " shadowed by " ++ fmtTok b
 renderLarkProblem _ _ UnrepresentableSelect =
   "data-dependent Select branch cannot be projected to context-free Lark"
+renderLarkProblem _ _ (GrammarTooLarge actual limit) =
+  "emitted Lark grammar size (" ++ show actual ++ " bytes) exceeds maxBytes limit (" ++ show limit ++ " bytes)"
 
 public export
 (Show tok, Show rule) => Show (GrammarProblem tok rule) where

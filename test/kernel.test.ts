@@ -49,6 +49,7 @@ describe("Wasm64 idris2ts host & Kernel.idr.wasm lifecycle", () => {
 		const syncInst = loadIdrisModuleSync(kernelUrl)
 		expect(syncInst.contract.module).toBe("Typecomb.Wasm.Kernel")
 		expect(syncInst.contract.operations.map((o) => o.name)).toEqual([
+			"analyzeSpec",
 			"compileSpec",
 			"emitLarkFromSpec",
 			"lexCompiled",
@@ -74,14 +75,16 @@ describe("Wasm64 idris2ts host & Kernel.idr.wasm lifecycle", () => {
 		syncInst.close()
 	})
 
-	it("returns exact full-token spans on UnexpectedToken across Tier0A_Fused, Tier0B_Direct, and Tier1_Gll", () => {
+	it("returns exact full-token spans and tokenIndex on UnexpectedToken across Tier0A_Fused, Tier0B_Direct, and Tier1_Gll", () => {
 		const T = tokens({
 			Num: /[0-9]+/u,
 			Plus: /\+/u,
+			Star: /\*/u,
 			BadWord: /[a-z_]+/u,
 			Space: { pattern: /[ \t]+/u, skip: true }
 		})
 
+		// Tier0A_Fused (LL(1))
 		const DetG = grammar(T).define<{ s: number }>((g) => ({
 			s: seq(g.tok("Num"), g.tok("Plus"), g.tok("Num")).map(
 				([a, , b]) => Number(a.text) + Number(b.text)
@@ -95,10 +98,40 @@ describe("Wasm64 idris2ts host & Kernel.idr.wasm lifecycle", () => {
 			expect(detBad.error.token.kind).toBe("BadWord")
 			expect(detBad.error.token.span).toEqual({ start: 5, end: 20 })
 			expect(detBad.error.token.text).toBe("unexpected_word")
+			expect(detBad.error.tokenIndex).toBe(2)
 		} else {
 			throw new Error("Expected UnexpectedToken on Tier0A_Fused")
 		}
 
+		// Tier0B_Direct (Pratt precedence)
+		const PrattG = grammar(T).define<{ e: number }>((g) => ({
+			e: branches(
+				prec.left(
+					1,
+					seq(g.ref("e"), g.tok("Plus"), g.ref("e")).map(([a, , b]) => a + b)
+				),
+				prec.left(
+					2,
+					seq(g.ref("e"), g.tok("Star"), g.ref("e")).map(([a, , b]) => a * b)
+				),
+				g.tok("Num").map((t) => Number(t.text))
+			)
+		}))
+		const PrattC = compile(PrattG, "e")
+		expect(PrattC.tier).toBe("Tier0B_Direct")
+		// Visible tokens: 0:'1', 1:'+', 2:'2', 3:'*', 4:'bad_rhs' (bytes 10..17)
+		const prattBad = PrattC.parse("1 + 2 *   bad_rhs")
+		expect(prattBad._tag).toBe("Rejected")
+		if (prattBad._tag === "Rejected" && prattBad.error._tag === "UnexpectedToken") {
+			expect(prattBad.error.token.kind).toBe("BadWord")
+			expect(prattBad.error.token.span).toEqual({ start: 10, end: 17 })
+			expect(prattBad.error.token.text).toBe("bad_rhs")
+			expect(prattBad.error.tokenIndex).toBe(4)
+		} else {
+			throw new Error("Expected UnexpectedToken on Tier0B_Direct")
+		}
+
+		// Tier1_Gll (non-deterministic GLL)
 		const GllG = grammar(T).define<{ e: number }>((g) => ({
 			e: alt(
 				seq(g.ref("e"), g.tok("Plus"), g.ref("e")).map(([a, , b]) => a + b),
@@ -107,12 +140,14 @@ describe("Wasm64 idris2ts host & Kernel.idr.wasm lifecycle", () => {
 		}))
 		const GllC = compile(GllG, "e")
 		expect(GllC.tier).toBe("Tier1_Gll")
-		const gllBad = GllC.parse("12 + trailing_bad_tok")
+		// Visible tokens: 0:'12', 1:'+', 2:'34', 3:'+', 4:'trailing_bad_tok' (bytes 10..26)
+		const gllBad = GllC.parse("12 + 34 + trailing_bad_tok")
 		expect(gllBad._tag).toBe("Rejected")
 		if (gllBad._tag === "Rejected" && gllBad.error._tag === "UnexpectedToken") {
 			expect(gllBad.error.token.kind).toBe("BadWord")
-			expect(gllBad.error.token.span).toEqual({ start: 5, end: 21 })
+			expect(gllBad.error.token.span).toEqual({ start: 10, end: 26 })
 			expect(gllBad.error.token.text).toBe("trailing_bad_tok")
+			expect(gllBad.error.tokenIndex).toBe(4)
 		} else {
 			throw new Error("Expected UnexpectedToken on Tier1_Gll")
 		}
@@ -266,12 +301,69 @@ describe("LL(1) JSON grammar (Tier0A_Fused) & HDT1 parity", () => {
 			}
 		}
 
-		// Invalid JSON is rejected with structured error
+		// Invalid JSON is rejected with exact multi-byte UnexpectedToken span & tokenIndex
 		const bad = Json.parse('{"a": [1, ]}')
 		expect(bad._tag).toBe("Rejected")
 		if (bad._tag === "Rejected") {
 			expect(describeErr(bad.error)).toContain("Unexpected")
+			expect(bad.error._tag).toBe("UnexpectedToken")
+			if (bad.error._tag === "UnexpectedToken") {
+				expect(bad.error.token.kind).toBe("RBracket")
+				expect(bad.error.token.text).toBe("]")
+				expect(bad.error.token.span).toEqual({ start: 10, end: 11 })
+				expect(bad.error.tokenIndex).toBe(6)
+			}
 		}
+
+		// Multi-char unexpected token after multi-byte UTF-8 and skipped whitespace
+		const badMulti = Json.parse('{"café": 1, 12345: 2}')
+		expect(badMulti._tag).toBe("Rejected")
+		if (badMulti._tag === "Rejected") {
+			expect(badMulti.error._tag).toBe("UnexpectedToken")
+			if (badMulti.error._tag === "UnexpectedToken") {
+				// Visible tokens: 0:'{', 1:'"café"' (7 bytes), 2:':', 3:'1', 4:',', 5:'12345' (bytes 13..18)
+				expect(badMulti.error.token.kind).toBe("Num")
+				expect(badMulti.error.token.text).toBe("12345")
+				expect(badMulti.error.token.span).toEqual({ start: 13, end: 18 })
+				expect(badMulti.error.tokenIndex).toBe(5)
+				expect(badMulti.error.expected).toContainEqual({ _tag: "Token", kind: "Str" })
+			}
+		}
+
+		// Multi-byte UTF-8 unexpected trailing token
+		const badUtf8Tok = Json.parse('{"a": 1} "café"')
+		expect(badUtf8Tok._tag).toBe("Rejected")
+		if (badUtf8Tok._tag === "Rejected") {
+			expect(badUtf8Tok.error._tag).toBe("UnexpectedToken")
+			if (badUtf8Tok.error._tag === "UnexpectedToken") {
+				// Visible tokens: 0:'{', 1:'"a"', 2:':', 3:'1', 4:'}', 5:'"café"' (bytes 9..16)
+				expect(badUtf8Tok.error.token.kind).toBe("Str")
+				expect(badUtf8Tok.error.token.text).toBe('"café"')
+				expect(badUtf8Tok.error.token.span).toEqual({ start: 9, end: 16 })
+				expect(badUtf8Tok.error.tokenIndex).toBe(5)
+			}
+		}
+
+		// Unexpected end of input still yields UnexpectedEnd
+		const badEof = Json.parse('{"a": [1, ')
+		expect(badEof._tag).toBe("Rejected")
+		if (badEof._tag === "Rejected") {
+			expect(badEof.error._tag).toBe("UnexpectedEnd")
+			if (badEof.error._tag === "UnexpectedEnd") {
+				expect(badEof.error.offset).toBe(10)
+			}
+		}
+
+		// Static ambiguity analysis on LL(1) JSON: Skipped by default, ProvenDeterministic when enabled
+		const repSkip = Json.analyze()
+		expect(repSkip.tier).toBe("Tier0A_Fused")
+		expect(repSkip.isDeterministic).toBe(true)
+		expect(repSkip.ambiguity).toEqual({ _tag: "Skipped" })
+
+		const repDet = Json.analyze({ checkAmbiguity: true })
+		expect(repDet.tier).toBe("Tier0A_Fused")
+		expect(repDet.isDeterministic).toBe(true)
+		expect(repDet.ambiguity).toEqual({ _tag: "ProvenDeterministic" })
 	})
 })
 
@@ -357,6 +449,9 @@ describe("Precedence DAG (Left, Right, NonAssoc, Asymmetric, Partial Order, Forb
 		const Calc = compile(G)
 		expect(Calc.tierOf("expr")).toBe("Tier0B_Direct")
 		expect(Calc.isDeterministic("expr")).toBe(true)
+		expect(Calc.analyze("expr", { checkAmbiguity: true }).ambiguity).toEqual({
+			_tag: "ProvenDeterministic"
+		})
 
 		const parsed = Calc.parse("expr", "-2^2 + f(1, 2)!")
 		expect(parsed._tag).toBe("Parsed")
@@ -549,6 +644,51 @@ describe("Combinators, notFollowedBy, select, ambiguity fail-closed & null-cycle
 			a: alt(g.ref("a"), succeed(0))
 		}))
 		expect(() => compile(CycleG, "a")).toThrow(GrammarError)
+
+		// Static bounded ambiguity checker (`analyze({ checkAmbiguity: true })`):
+		// 1. Ambiguous grammar `S = S S | a` finds genuine witness `["A", "A", "A"]`
+		const ATok = tokens({
+			A: /a/u,
+			Space: { pattern: /[ \t]+/u, skip: true }
+		})
+		const AmbSG = grammar(ATok).define<{ s: string }>((g) => ({
+			s: alt(
+				seq(g.ref("s"), g.ref("s")).map(([l, r]) => `(${l}${r})`),
+				g.tok("A").map((t) => t.text)
+			)
+		}))
+		const AmbS = compile(AmbSG, "s")
+		const foundS = AmbS.analyze({ checkAmbiguity: true })
+		expect(foundS.tier).toBe("Tier1_Gll")
+		expect(foundS.isDeterministic).toBe(false)
+		expect(foundS.ambiguity._tag).toBe("Found")
+		if (foundS.ambiguity._tag === "Found") {
+			expect(foundS.ambiguity.witnessCount).toBeGreaterThanOrEqual(2)
+			expect(foundS.ambiguity.witness.length).toBeGreaterThanOrEqual(3)
+			expect(foundS.ambiguity.witness.every((k) => k === "A")).toBe(true)
+			const witnessInput = foundS.ambiguity.witness.map(() => "a").join(" ")
+			expect(AmbS.parse(witnessInput)._tag).toBe("Ambiguous")
+		}
+
+		// 2. Small budget returns Unproven with reported bounds
+		const unprovenS = AmbS.analyze({
+			checkAmbiguity: true,
+			maxWitnessLength: 2,
+			maxSearchSteps: 2
+		})
+		expect(unprovenS.ambiguity).toEqual({
+			_tag: "Unproven",
+			maxWitnessLength: 2,
+			maxSearchSteps: 2
+		})
+
+		// 3. Ambiguous `E = E + E | Num` finds a genuine witness
+		const foundE = Ambig.analyze({ checkAmbiguity: true })
+		expect(foundE.ambiguity._tag).toBe("Found")
+		if (foundE.ambiguity._tag === "Found") {
+			expect(foundE.ambiguity.witnessCount).toBeGreaterThanOrEqual(2)
+			expect(foundE.ambiguity.witness).toEqual(["Num", "Plus", "Num", "Plus", "Num"])
+		}
 	})
 })
 
@@ -596,6 +736,9 @@ describe("Certified Lark emission, Hadal HDT1 round-trip, and json.* schema vali
 		if (openAi._tag !== "Ok") return
 		expect(openAi.artifact.guarantees.certifiedExact).toBe(true)
 		expect(openAi.artifact.sha256).toBe(sha256Hex(openAi.artifact.grammar))
+		expect(openAi.artifact.stats.bytes).toBe(enc.encode(openAi.artifact.grammar).byteLength)
+		expect(openAi.artifact.stats.rules).toBeGreaterThan(0)
+		expect(openAi.artifact.stats.terminals).toBeGreaterThan(0)
 		expect(toCustomTool("calc", "Calculate", openAi.artifact).format.syntax).toBe("lark")
 
 		const hadal = Expr.toLark({ dialect: "hadal-lark" })
@@ -603,12 +746,57 @@ describe("Certified Lark emission, Hadal HDT1 round-trip, and json.* schema vali
 		if (hadal._tag !== "Ok") return
 		expect(hadal.artifact.guarantees.certifiedExact).toBe(true)
 		expect(hadal.artifact.sha256).toBe(sha256Hex(hadal.artifact.grammar))
+		expect(hadal.artifact.stats.bytes).toBe(enc.encode(hadal.artifact.grammar).byteLength)
+		expect(hadal.artifact.stats.rules).toBeGreaterThan(0)
+		expect(hadal.artifact.stats.terminals).toBeGreaterThan(0)
 		expect(toCustomTool("calc", "Calculate", hadal.artifact).format.syntax).toBe("hadal-lark")
 
 		const compact = Expr.toLark({ dialect: "hadal-lark", compact: true })
 		expect(compact._tag).toBe("Ok")
 		if (compact._tag === "Ok") {
 			expect(compact.artifact.grammar.length).toBeLessThanOrEqual(hadal.artifact.grammar.length)
+			expect(compact.artifact.stats.bytes).toBe(enc.encode(compact.artifact.grammar).byteLength)
+			expect(compact.artifact.stats.bytes).toBeLessThanOrEqual(hadal.artifact.stats.bytes)
+		}
+
+		// maxBytes budget enforcement: exact bound passes, smaller bound fails with GrammarTooLarge
+		const exactCap = Expr.toLark({ dialect: "hadal-lark", maxBytes: hadal.artifact.stats.bytes })
+		expect(exactCap._tag).toBe("Ok")
+
+		const tooSmall = Expr.toLark({ dialect: "hadal-lark", maxBytes: 10 })
+		expect(tooSmall).toEqual({
+			_tag: "Err",
+			problems: [{ _tag: "GrammarTooLarge", actual: hadal.artifact.stats.bytes, limit: 10 }]
+		})
+
+		// gluingStrategy: "strict" refuses lexical merge conflict with no skip token;
+		// "allow-unsafe" emits grammar with certifiedExact === false and refuses decodeConstrainedText
+		const GlueT = tokens({ Ident: /[a-z]+/u })
+		const GlueG = grammar(GlueT).define<{ pair: readonly [string, string] }>((g) => ({
+			pair: seq(g.tok("Ident"), g.tok("Ident")).map(([a, b]) => [a.text, b.text] as const)
+		}))
+		const Glue = compile(GlueG, "pair")
+		expect(Glue.toLark({ dialect: "openai-lark", gluingStrategy: "strict" })._tag).toBe("Err")
+
+		const unsafeGlue = Glue.toLark({ dialect: "openai-lark", gluingStrategy: "allow-unsafe" })
+		expect(unsafeGlue._tag).toBe("Ok")
+		if (unsafeGlue._tag === "Ok") {
+			expect(unsafeGlue.artifact.guarantees.certifiedExact).toBe(false)
+			expect(unsafeGlue.artifact.guarantees.lexEquiv).toBe(false)
+			expect(unsafeGlue.artifact.guarantees.tapeBijection).toBe(false)
+			expect(unsafeGlue.artifact.guarantees.syntaxEquiv).toBe(true)
+			expect(unsafeGlue.artifact.stats.bytes).toBe(
+				enc.encode(unsafeGlue.artifact.grammar).byteLength
+			)
+			const unsafeResp: HadalResponseLike = {
+				status: "completed",
+				output: [{ type: "custom_tool_call", call_id: "u1", name: "glue", input: "ab" }]
+			}
+			const denied = decodeConstrainedText(unsafeGlue.artifact, "glue", unsafeResp)
+			expect(denied._tag).toBe("Err")
+			if (denied._tag === "Err") {
+				expect(denied.error._tag).toBe("UncertifiedGrammar")
+			}
 		}
 
 		// Tier 0A + Tier 1 OpenAI Responses decoding

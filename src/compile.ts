@@ -30,6 +30,7 @@ import { encodeGrammarToTgs1, encodeTokensOnlyTgs1, type EncodedGrammar } from "
 
 export type ExecutionTier = "Tier0A_Fused" | "Tier0B_Direct" | "Tier1_Gll"
 export type LarkDialect = "openai-lark" | "hadal-lark"
+export type GluingStrategy = "strict" | "allow-unsafe"
 
 export interface CompileOptions {
 	readonly strictShadowing?: boolean
@@ -38,6 +39,13 @@ export interface CompileOptions {
 export interface LarkOptions {
 	readonly dialect?: LarkDialect
 	readonly compact?: boolean
+	readonly gluingStrategy?: GluingStrategy
+	readonly maxBytes?: number
+}
+export interface LarkStats {
+	readonly bytes: number
+	readonly rules: number
+	readonly terminals: number
 }
 export interface LarkGuarantees {
 	readonly certifiedExact: boolean
@@ -51,6 +59,7 @@ export type LarkProblem<K extends string = string> =
 	| { readonly _tag: "LexicalMergeConflict"; readonly left: K; readonly right: K }
 	| { readonly _tag: "ShadowedConflict"; readonly shadowed: K; readonly shadower: K }
 	| { readonly _tag: "UnrepresentableSelect" }
+	| { readonly _tag: "GrammarTooLarge"; readonly actual: number; readonly limit: number }
 	| { readonly _tag: "KernelLarkError"; readonly message: string }
 
 export interface LarkArtifact<K extends string, T> {
@@ -60,6 +69,7 @@ export interface LarkArtifact<K extends string, T> {
 	readonly dialect: LarkDialect
 	readonly grammar: string
 	readonly sha256: string
+	readonly stats: LarkStats
 	readonly tapeMap: LarkTapeMap
 	readonly guarantees: LarkGuarantees
 	readonly jsonSchema?: Readonly<Record<string, unknown>>
@@ -67,6 +77,35 @@ export interface LarkArtifact<K extends string, T> {
 export type LarkResult<K extends string, T> =
 	| { readonly _tag: "Ok"; readonly artifact: LarkArtifact<K, T> }
 	| { readonly _tag: "Err"; readonly problems: readonly LarkProblem<K>[] }
+
+export interface AnalyzeOptions {
+	readonly checkAmbiguity?: boolean
+	readonly maxWitnessLength?: number
+	readonly maxSearchSteps?: number
+}
+export type AmbiguityAnalysis<K extends string = string> =
+	| { readonly _tag: "ProvenDeterministic" }
+	| {
+			readonly _tag: "Found"
+			readonly witness: readonly K[]
+			readonly witnessCount: number
+	  }
+	| {
+			readonly _tag: "Unproven"
+			readonly maxWitnessLength: number
+			readonly maxSearchSteps: number
+	  }
+	| { readonly _tag: "Skipped" }
+
+export interface AnalysisReport<K extends string = string> {
+	readonly entry: string
+	readonly tier: ExecutionTier
+	readonly isDeterministic: boolean
+	readonly nStates: number
+	readonly dfaStates: number
+	readonly dfaClasses: number
+	readonly ambiguity: AmbiguityAnalysis<K>
+}
 
 export interface CompiledEntry<K extends string, T, SK extends string = string> {
 	readonly entry: string
@@ -81,6 +120,7 @@ export interface CompiledEntry<K extends string, T, SK extends string = string> 
 	parse(input: string | Uint8Array): ParseResult<K, T>
 	parseToHdt1(input: string | Uint8Array): ParseResult<K, Uint8Array>
 	recognize(input: string | Uint8Array): boolean
+	analyze(options?: AnalyzeOptions): AnalysisReport<K>
 	toLark(options?: LarkOptions): LarkResult<K, T>
 	evalTape(hdt1: Uint8Array, tapeMap?: LarkTapeMap): ParseResult<K, T>
 	decodeTape(hdt1: Uint8Array, tapeMap?: LarkTapeMap): ParseResult<K, T>
@@ -101,6 +141,7 @@ export interface Compiled<K extends string, Rules, SK extends string = string> {
 	recognize<N extends keyof Rules & string>(entry: N, input: string | Uint8Array): boolean
 	tierOf<N extends keyof Rules & string>(entry: N): ExecutionTier
 	isDeterministic<N extends keyof Rules & string>(entry: N): boolean
+	analyze<N extends keyof Rules & string>(entry: N, options?: AnalyzeOptions): AnalysisReport<K>
 	toLark<N extends keyof Rules & string>(entry: N, options?: LarkOptions): LarkResult<K, Rules[N]>
 	evalTape<N extends keyof Rules & string>(
 		entry: N,
@@ -172,6 +213,26 @@ function callLexTokens(
 	return { tokens: out, invalid: [] }
 }
 
+function decodeExpected<K extends string>(
+	raw: unknown,
+	tokens: TokenSetInternal
+): Expectation<K>[] {
+	const expected: Expectation<K>[] = []
+	if (Array.isArray(raw)) {
+		for (const rawId of raw) {
+			const meta = tokens.allTokens[numOf(rawId, -1)]
+			if (meta !== undefined && !meta.isSkip) {
+				expected.push(
+					meta.display !== undefined
+						? { _tag: "Token", kind: recoverKind<K>(meta.name), display: meta.display }
+						: { _tag: "Token", kind: recoverKind<K>(meta.name) }
+				)
+			}
+		}
+	}
+	return expected
+}
+
 function parseFailureFromKernel<K extends string>(
 	err: unknown,
 	encoded: EncodedGrammar,
@@ -199,40 +260,27 @@ function parseFailureFromKernel<K extends string>(
 			}
 		}
 	}
-	const off = numOf(args[0], inputBytes.byteLength)
-	const endOff = numOf(args[1], off)
-	const msg = strOf(args[2], tag)
-	const expected: Expectation<K>[] = []
-	if (Array.isArray(args[3])) {
-		for (const rawId of args[3]) {
-			const meta = tokens.allTokens[numOf(rawId, -1)]
-			if (meta !== undefined && !meta.isSkip) {
-				expected.push(
-					meta.display !== undefined
-						? { _tag: "Token", kind: recoverKind<K>(meta.name), display: meta.display }
-						: { _tag: "Token", kind: recoverKind<K>(meta.name) }
-				)
-			}
-		}
-	}
 	const context = [{ rule: encoded.entryName, label: encoded.entryLabel, startOffset: 0 }]
-	if (msg.startsWith("unexpected ") && !msg.startsWith("unexpected end of input")) {
-		const found = msg.slice(11)
-		if (tokens.kindToId.has(found)) {
-			const start = Math.max(0, Math.min(off, inputBytes.byteLength))
-			const end = Math.max(start, Math.min(endOff, inputBytes.byteLength))
-			const span = { start, end }
-			const token = createToken(
-				recoverKind<K>(found),
-				span,
-				inputBytes.subarray(span.start, span.end)
-			)
-			return {
-				_tag: "Rejected",
-				error: { _tag: "UnexpectedToken", token, tokenIndex: 0, expected, context }
-			}
+	if (tag === "ErrUnexpectedToken") {
+		const rawStart = numOf(args[0])
+		const rawEnd = numOf(args[1], rawStart)
+		const tokId = numOf(args[2], -1)
+		const tokenIndex = numOf(args[3])
+		const expected = decodeExpected<K>(args[4], tokens)
+		const start = Math.max(0, Math.min(rawStart, inputBytes.byteLength))
+		const end = Math.max(start, Math.min(rawEnd, inputBytes.byteLength))
+		const span = { start, end }
+		const meta = tokens.allTokens[tokId]
+		const kindName = meta !== undefined ? meta.name : `token#${tokId}`
+		const token = createToken(recoverKind<K>(kindName), span, inputBytes.subarray(start, end))
+		return {
+			_tag: "Rejected",
+			error: { _tag: "UnexpectedToken", token, tokenIndex, expected, context }
 		}
 	}
+	const off = numOf(args[0], inputBytes.byteLength)
+	const msg = strOf(args[2], tag)
+	const expected = decodeExpected<K>(args[3], tokens)
 	return {
 		_tag: "Rejected",
 		error: {
@@ -245,20 +293,89 @@ function parseFailureFromKernel<K extends string>(
 	}
 }
 
+function callAnalyzeSpec<K extends string>(
+	kernel: IdrisModuleInstance,
+	encoded: EncodedGrammar,
+	tokens: TokenSetInternal,
+	options?: AnalyzeOptions
+): AnalysisReport<K> {
+	const checkAmbig = options?.checkAmbiguity ?? false
+	const maxWitnessLen = Math.max(0, Math.floor(options?.maxWitnessLength ?? 16))
+	const maxSearchSteps = Math.max(0, Math.floor(options?.maxSearchSteps ?? 500))
+	const res = kernel.call(
+		"analyzeSpec",
+		encoded.specBytes,
+		checkAmbig ? 1 : 0,
+		maxWitnessLen,
+		maxSearchSteps
+	)
+	if (res._tag === "Refused") {
+		throw new GrammarError([grammarProblemFromKernel(res.error, encoded.entryName)])
+	}
+	const r = recOf(res.value)
+	const tier = tierOfCode(numOf(r?.["tier"], 2))
+	const ambTag = numOf(r?.["ambiguityTag"], 3)
+	let ambiguity: AmbiguityAnalysis<K>
+	if (ambTag === 0) {
+		ambiguity = { _tag: "ProvenDeterministic" }
+	} else if (ambTag === 1) {
+		const rawToks = Array.isArray(r?.["witnessToks"]) ? r["witnessToks"] : []
+		const witness: K[] = []
+		for (const rawId of rawToks) {
+			const meta = tokens.allTokens[numOf(rawId, -1)]
+			if (meta !== undefined) witness.push(recoverKind<K>(meta.name))
+		}
+		ambiguity = {
+			_tag: "Found",
+			witness,
+			witnessCount: numOf(r?.["witnessCount"], 2)
+		}
+	} else if (ambTag === 2) {
+		ambiguity = {
+			_tag: "Unproven",
+			maxWitnessLength: numOf(r?.["maxWitnessLen"], maxWitnessLen),
+			maxSearchSteps: numOf(r?.["maxSearchSteps"], maxSearchSteps)
+		}
+	} else {
+		ambiguity = { _tag: "Skipped" }
+	}
+	return {
+		entry: encoded.entryName,
+		tier,
+		isDeterministic: boolOf(r?.["isDeterministic"], tier !== "Tier1_Gll"),
+		nStates: numOf(r?.["nStates"]),
+		dfaStates: numOf(r?.["dfaStates"]),
+		dfaClasses: numOf(r?.["dfaClasses"]),
+		ambiguity
+	}
+}
+
 function callEmitLark<K extends string, T>(
 	kernel: IdrisModuleInstance,
 	encoded: EncodedGrammar,
 	options?: LarkOptions
 ): LarkResult<K, T> {
 	const dialect: LarkDialect = options?.dialect ?? "hadal-lark"
+	const gluingStrategy: GluingStrategy = options?.gluingStrategy ?? "strict"
+	const rawMaxBytes = options?.maxBytes
+	const wireMaxBytes = rawMaxBytes !== undefined && rawMaxBytes > 0 ? Math.floor(rawMaxBytes) : 0
 	const res = kernel.call(
 		"emitLarkFromSpec",
 		encoded.specBytes,
 		dialect === "hadal-lark" ? 1 : 0,
-		options?.compact ? 1 : 0
+		options?.compact ? 1 : 0,
+		gluingStrategy === "allow-unsafe" ? 1 : 0,
+		wireMaxBytes
 	)
 	if (res._tag === "Refused") {
-		const msg = strOf(unpackKernelErr(res.error).args[0], JSON.stringify(res.error))
+		const { tag, args } = unpackKernelErr(res.error)
+		if (tag === "ErrLarkTooLarge") {
+			return {
+				_tag: "Err",
+				problems: [{ _tag: "GrammarTooLarge", actual: numOf(args[0]), limit: numOf(args[1]) }]
+			}
+		}
+		const msg = strOf(args[0], JSON.stringify(res.error))
 		const prob: LarkProblem<K> = msg.includes("layout-sensitive")
 			? { _tag: "LayoutNotProjected" }
 			: msg.includes("Select")
@@ -269,6 +386,25 @@ function callEmitLark<K extends string, T>(
 	const r = recOf(res.value)
 	const lexEquiv = boolOf(r?.["lexEquiv"], true)
 	const syntaxEquiv = boolOf(r?.["syntaxEquiv"], true)
+	const tapeBijection = boolOf(r?.["tapeBiject"], true)
+	const certifiedExact = boolOf(r?.["certifiedExact"], lexEquiv && syntaxEquiv && tapeBijection)
+	const stats: LarkStats = {
+		bytes: numOf(r?.["statsBytes"]),
+		rules: numOf(r?.["statsRules"]),
+		terminals: numOf(r?.["statsTerminals"])
+	}
+	if (rawMaxBytes !== undefined && rawMaxBytes <= 0 && stats.bytes > rawMaxBytes) {
+		return {
+			_tag: "Err",
+			problems: [
+				{
+					_tag: "GrammarTooLarge",
+					actual: stats.bytes,
+					limit: Math.max(0, Math.floor(rawMaxBytes))
+				}
+			]
+		}
+	}
 	const tokOrigIds = Array.isArray(r?.["tokOrigIds"])
 		? r["tokOrigIds"].map((x) => numOf(x, -1))
 		: []
@@ -292,12 +428,13 @@ function callEmitLark<K extends string, T>(
 			dialect,
 			grammar: strOf(r?.["grammarText"]),
 			sha256: strOf(r?.["sha256Hex"]),
+			stats,
 			tapeMap: { terminalToTok: Int32Array.from(tokOrigIds), branchLookup },
 			guarantees: {
-				certifiedExact: lexEquiv && syntaxEquiv,
+				certifiedExact,
 				lexEquiv,
 				syntaxEquiv,
-				tapeBijection: boolOf(r?.["tapeBiject"], true),
+				tapeBijection,
 				isJsonIsomorphic: encoded.jsonRootSchema !== null
 			},
 			...(jsonSchema !== undefined ? { jsonSchema } : {})
@@ -457,12 +594,14 @@ function compileSingleEntry<K extends string, T, SK extends string>(
 				"Parsed"
 			)
 		},
+		analyze: (analyzeOptions) => callAnalyzeSpec<K>(kernel, encoded, def.tokens, analyzeOptions),
 		toLark: (larkOptions) => {
 			const res = callEmitLark<K, T>(kernel, encoded, larkOptions)
 			if (
 				res._tag === "Ok" &&
 				(larkOptions?.dialect ?? "hadal-lark") === "hadal-lark" &&
-				!larkOptions?.compact
+				!larkOptions?.compact &&
+				(larkOptions?.gluingStrategy ?? "strict") === "strict"
 			) {
 				cachedHadalSha256 = res.artifact.sha256
 			}
@@ -517,6 +656,7 @@ export function compile<K extends string, Rules, SK extends string = string>(
 		recognize: (entry, input) => getEntry(entry).recognize(input),
 		tierOf: (entry) => getEntry(entry).tier,
 		isDeterministic: (entry) => getEntry(entry).isDeterministic,
+		analyze: (entry, analyzeOptions) => getEntry(entry).analyze(analyzeOptions),
 		toLark: (entry, larkOptions) => getEntry(entry).toLark(larkOptions),
 		evalTape: (entry, hdt1, tapeMap) => getEntry(entry).evalTape(hdt1, tapeMap),
 		decodeTape: (entry, hdt1, tapeMap) => getEntry(entry).decodeTape(hdt1, tapeMap)
