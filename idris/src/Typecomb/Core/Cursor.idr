@@ -165,9 +165,15 @@ data SourceBuf : Type where
   MkSourceBuf : (len : Int) -> (buf : Buffer) -> SourceBuf
 
 ||| Exact byte length of the source payload (excluding the 16-byte sentinel).
-export
+export %inline
 sourceLen : SourceBuf -> Int
 sourceLen (MkSourceBuf len _) = len
+
+||| Read-only access to the underlying sentinel-padded `Buffer` (e.g. for zero-copy
+||| UTF-8 slice hashers and interners). Callers must never mutate the returned buffer.
+export %inline
+sourceBuffer : SourceBuf -> Buffer
+sourceBuffer (MkSourceBuf _ buf) = buf
 
 zeroSentinel : HasIO io => Buffer -> Int -> io ()
 zeroSentinel buf len = do
@@ -266,26 +272,54 @@ export
 byteAt : HasIO io => SourceBuf -> Int -> io Bits8
 byteAt (MkSourceBuf _ buf) off = getBits8 buf off
 
+||| Concrete `IO` byte read (zero `HasIO` dictionary passing).
+export %inline
+byteAtIO : SourceBuf -> Int -> IO Bits8
+byteAtIO (MkSourceBuf _ buf) off = getBits8 buf off
+
 ||| Read a little-endian 16-bit word at machine `Int` offset.
 export
 u16At : HasIO io => SourceBuf -> Int -> io Bits16
 u16At (MkSourceBuf _ buf) off = getBits16 buf off
+
+||| Concrete `IO` little-endian 16-bit word read.
+export %inline
+u16AtIO : SourceBuf -> Int -> IO Bits16
+u16AtIO (MkSourceBuf _ buf) off = getBits16 buf off
 
 ||| Read a little-endian 32-bit word at machine `Int` offset.
 export
 u32At : HasIO io => SourceBuf -> Int -> io Bits32
 u32At (MkSourceBuf _ buf) off = getBits32 buf off
 
+||| Concrete `IO` little-endian 32-bit word read.
+export %inline
+u32AtIO : SourceBuf -> Int -> IO Bits32
+u32AtIO (MkSourceBuf _ buf) off = getBits32 buf off
+
 ||| Read a little-endian 64-bit word at machine `Int` offset.
 export
 u64At : HasIO io => SourceBuf -> Int -> io Bits64
 u64At (MkSourceBuf _ buf) off = getBits64 buf off
+
+||| Concrete `IO` little-endian 64-bit word read.
+export %inline
+u64AtIO : SourceBuf -> Int -> IO Bits64
+u64AtIO (MkSourceBuf _ buf) off = getBits64 buf off
 
 ||| Materialize UTF-8 slice `[start, end)` in one `Data.Buffer.getString` call
 ||| (O(sliceLen), zero `List Char`).
 export
 sliceUtf8 : HasIO io => SourceBuf -> (start : Int) -> (end : Int) -> io String
 sliceUtf8 (MkSourceBuf len buf) start end =
+  let s = if start < 0 then 0 else start
+      e = if end > len then len else end
+  in if e <= s then pure "" else getString buf s (e - s)
+
+||| Concrete `IO` UTF-8 slice `[start, end)` (zero `HasIO` dictionary passing).
+export %inline
+sliceUtf8IO : SourceBuf -> (start : Int) -> (end : Int) -> IO String
+sliceUtf8IO (MkSourceBuf len buf) start end =
   let s = if start < 0 then 0 else start
       e = if end > len then len else end
   in if e <= s then pure "" else getString buf s (e - s)
@@ -598,11 +632,16 @@ unpackLine lc =
   in cast i32
 
 ||| Unpack the column component from a packed `Bits64` line/column word.
-public export
+public export %inline
 unpackCol : Bits64 -> Int
 unpackCol lc =
   let i32 : Int32 = cast (the Bits32 (cast (prim__and_Bits64 lc 0xffffffff)))
   in cast i32
+
+||| Unpack both `(line, col)` from a packed `Bits64` line/column word.
+public export %inline
+unpackPos : Bits64 -> (Int, Int)
+unpackPos lc = (unpackLine lc, unpackCol lc)
 
 ------------------------------------------------------------------------------
 -- Flat Buffer SoA TokenTape (29 bytes/token, sentinel TOK_END_INPUT at `count`)
@@ -703,6 +742,109 @@ tapeSlice t i = do
   len <- tapeLen t i
   sliceUtf8 t.src off (off + len)
 
+-- Concrete `IO` `%inline` accessors (zero `HasIO` dictionary passing; safe for
+-- `0 <= i <= tape.count + 2` thanks to 3-slot `TOK_END_INPUT` sentinel padding).
+
+export %inline
+tapeTagIO : TokenTape -> Int -> IO Bits8
+tapeTagIO t i = getBits8 t.tags i
+
+export %inline
+tapeAuxIO : TokenTape -> Int -> IO Bits32
+tapeAuxIO t i = getBits32 t.aux (prim__shl_Int i 2)
+
+export %inline
+tapeOffIO : TokenTape -> Int -> IO Int
+tapeOffIO t i = cast <$> getBits32 t.byteOff (prim__shl_Int i 2)
+
+export %inline
+tapeLenIO : TokenTape -> Int -> IO Int
+tapeLenIO t i = cast <$> getBits32 t.byteLen (prim__shl_Int i 2)
+
+export %inline
+tapeStartLCIO : TokenTape -> Int -> IO Bits64
+tapeStartLCIO t i = getBits64 t.startLC (prim__shl_Int i 3)
+
+export %inline
+tapeEndLCIO : TokenTape -> Int -> IO Bits64
+tapeEndLCIO t i = getBits64 t.endLC (prim__shl_Int i 3)
+
+export %inline
+tapeStartColIO : TokenTape -> Int -> IO Int
+tapeStartColIO t i = unpackCol <$> getBits64 t.startLC (prim__shl_Int i 3)
+
+export %inline
+tapeSliceIO : TokenTape -> Int -> IO String
+tapeSliceIO t i = do
+  off <- tapeOffIO t i
+  len <- tapeLenIO t i
+  sliceUtf8IO t.src off (off + len)
+
+data AuxFuel : Type where
+  AFZ : AuxFuel
+  AFS : AuxFuel -> AuxFuel
+
+mkAuxFuel : Nat -> AuxFuel
+mkAuxFuel Z = AFZ
+mkAuxFuel (S k) = AFS (mkAuxFuel k)
+
+auxLeaf : AuxFuel
+auxLeaf = mkAuxFuel 256
+
+auxRamp : Nat -> AuxFuel -> List AuxFuel
+auxRamp Z _ = []
+auxRamp (S k) f = f :: auxRamp k (AFS f)
+
+auxRamp22 : List AuxFuel
+auxRamp22 = auxRamp 22 AFZ
+
+mapAuxLeaf : AuxFuel -> TokenTape -> Buffer -> Int -> Int ->
+             (Int -> Bits8 -> Bits32 -> Int -> Int -> IO Bits32) -> IO Int
+mapAuxLeaf AFZ _ _ _ i _ = pure i
+mapAuxLeaf (AFS k) tape dst cnt i f =
+  if i >= cnt
+    then pure i
+    else do
+      tag <- tapeTagIO tape i
+      ax  <- tapeAuxIO tape i
+      off <- tapeOffIO tape i
+      len <- tapeLenIO tape i
+      ax' <- f i tag ax off len
+      setBits32 dst (prim__shl_Int i 2) ax'
+      mapAuxLeaf k tape dst cnt (i + 1) f
+
+mapAuxBin : AuxFuel -> TokenTape -> Buffer -> Int -> Int ->
+            (Int -> Bits8 -> Bits32 -> Int -> Int -> IO Bits32) -> IO Int
+mapAuxBin AFZ tape dst cnt i f = mapAuxLeaf auxLeaf tape dst cnt i f
+mapAuxBin (AFS k) tape dst cnt i f = do
+  i1 <- mapAuxBin k tape dst cnt i f
+  if i1 >= cnt then pure i1 else mapAuxBin k tape dst cnt i1 f
+
+mapAuxExp : List AuxFuel -> TokenTape -> Buffer -> Int -> Int ->
+            (Int -> Bits8 -> Bits32 -> Int -> Int -> IO Bits32) -> IO ()
+mapAuxExp [] _ _ _ _ _ = pure ()
+mapAuxExp (fl :: fls) tape dst cnt i f = do
+  i1 <- mapAuxBin fl tape dst cnt i f
+  if i1 >= cnt then pure () else mapAuxExp fls tape dst cnt i1 f
+
+||| Build a new `TokenTape` with rewritten `aux` entries (for zero-copy post-lex
+||| identifier interning or payload indexing), sharing all other columns and
+||| `src` by reference. Preserves the 3 trailing sentinel slots.
+export
+mapTapeAuxIO : TokenTape ->
+               (Int -> Bits8 -> Bits32 -> Int -> Int -> IO Bits32) ->
+               IO TokenTape
+mapTapeAuxIO tape f = do
+  let cnt = tape.count
+  let cap = max 4 (cnt + 3)
+  Just newAux <- newBuffer (prim__shl_Int cap 2)
+    | Nothing => pure tape
+  mapAuxExp auxRamp22 tape newAux cnt 0 f
+  setBits32 newAux (prim__shl_Int cnt 2) 0
+  setBits32 newAux (prim__shl_Int (cnt + 1) 2) 0
+  setBits32 newAux (prim__shl_Int (cnt + 2) 2) 0
+  pure (MkTokenTape cnt tape.tags newAux tape.byteOff tape.byteLen tape.startLC tape.endLC tape.src)
+
 ------------------------------------------------------------------------------
 -- Mutable SoA TokenTape Builder (for single-pass DFA lexers)
 ------------------------------------------------------------------------------
@@ -732,11 +874,11 @@ allocTapeCols cap = do
   Just bELC  <- newBuffer (prim__shl_Int c 3)   | Nothing => pure Nothing
   pure (Just (bTags, bAux, bOff, bLen, bSLC, bELC))
 
-||| Allocate a fresh `TapeWriter` with initial slot capacity `initCap` (+1 for sentinel).
+||| Allocate a fresh `TapeWriter` with initial slot capacity `initCap` (+3 for sentinels).
 export
 newTapeWriter : HasIO io => Int -> io (Maybe TapeWriter)
 newTapeWriter initCap = do
-  let cap = max 16 (initCap + 1)
+  let cap = max 16 (initCap + 3)
   Just (ts, ax, bo, bl, sl, el) <- allocTapeCols cap
     | Nothing => pure Nothing
   pure (Just (MkTapeWriter 0 cap ts ax bo bl sl el))
@@ -765,27 +907,48 @@ writeSlot w i tag ax off len slc elc = do
   setBits64 w.wEndLC   (prim__shl_Int i 3)  elc
 
 ||| Append one token to a `TapeWriter`, doubling capacity when needed (always
-||| keeping at least 1 free slot for the trailing `TOK_END_INPUT` sentinel).
+||| keeping at least 3 free slots for trailing `TOK_END_INPUT` sentinels).
 export
 pushTapeTok : HasIO io => TapeWriter -> (tag : Bits8) -> (aux : Bits32) ->
               (byteOff : Int) -> (byteLen : Int) ->
               (startLC : Bits64) -> (endLC : Bits64) -> io TapeWriter
 pushTapeTok w0 tag ax off len slc elc = do
-  w <- if w0.wCount + 1 >= w0.wCap then growTapeWriter w0 else pure w0
+  w <- if w0.wCount + 3 >= w0.wCap then growTapeWriter w0 else pure w0
   writeSlot w w.wCount tag ax off len slc elc
   pure ({ wCount := w.wCount + 1 } w)
 
-||| Finalize a `TapeWriter` by writing the `TOK_END_INPUT` sentinel at slot
-||| `count` with `eofLC` and freezing into an immutable `TokenTape`.
+||| Concrete `IO` token append (zero `HasIO` dictionary overhead).
+export
+pushTapeTokIO : TapeWriter -> (tag : Bits8) -> (aux : Bits32) ->
+                (byteOff : Int) -> (byteLen : Int) ->
+                (startLC : Bits64) -> (endLC : Bits64) -> IO TapeWriter
+pushTapeTokIO w0 tag ax off len slc elc = do
+  w <- if w0.wCount + 3 >= w0.wCap then growTapeWriter w0 else pure w0
+  let i    = w.wCount
+      off4 = prim__shl_Int i 2
+      off8 = prim__shl_Int i 3
+  setBits8  w.wTags    i    tag
+  setBits32 w.wAux     off4 ax
+  setBits32 w.wByteOff off4 (cast off)
+  setBits32 w.wByteLen off4 (cast len)
+  setBits64 w.wStartLC off8 slc
+  setBits64 w.wEndLC   off8 elc
+  pure ({ wCount := i + 1 } w)
+
+||| Finalize a `TapeWriter` by writing 3 `TOK_END_INPUT` sentinels at slots
+||| `count`, `count + 1`, and `count + 2` with `eofLC` and freezing into an
+||| immutable `TokenTape`.
 export
 freezeTapeWriter : HasIO io => TapeWriter -> SourceBuf -> (eofLC : Bits64) -> io TokenTape
 freezeTapeWriter w0 src eofLC = do
-  w <- if w0.wCount >= w0.wCap then growTapeWriter w0 else pure w0
+  w <- if w0.wCount + 3 > w0.wCap then growTapeWriter w0 else pure w0
   let eofOff = sourceLen src
-  writeSlot w w.wCount TOK_END_INPUT 0 eofOff 0 eofLC eofLC
+  writeSlot w w.wCount       TOK_END_INPUT 0 eofOff 0 eofLC eofLC
+  writeSlot w (w.wCount + 1) TOK_END_INPUT 0 eofOff 0 eofLC eofLC
+  writeSlot w (w.wCount + 2) TOK_END_INPUT 0 eofOff 0 eofLC eofLC
   pure (MkTokenTape w.wCount w.wTags w.wAux w.wByteOff w.wByteLen w.wStartLC w.wEndLC src)
 
-||| Construct an empty `TokenTape` (with only the `TOK_END_INPUT` sentinel at slot 0).
+||| Construct an empty `TokenTape` (with 3 `TOK_END_INPUT` sentinels at slots 0..2).
 export
 emptyTokenTape : HasIO io => SourceBuf -> io TokenTape
 emptyTokenTape src = do

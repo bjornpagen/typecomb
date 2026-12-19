@@ -27,6 +27,9 @@ import public Typecomb.Compile.Bake
 import public Typecomb.Lex.Rx
 import public Typecomb.Lex.Dfa
 import public Typecomb.Lex.Scan
+import public Typecomb.Lex.Swar
+import public Typecomb.Direct
+import public Typecomb.Layout
 import public Typecomb.Engine.Sppf
 import public Typecomb.Engine.Det
 import public Typecomb.Engine.Gll

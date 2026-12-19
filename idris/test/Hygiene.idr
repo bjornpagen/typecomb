@@ -39,11 +39,14 @@ import Typecomb.Core.Error
 import Typecomb.Core.Finite
 import Typecomb.Core.Prec
 import Typecomb.Core.Syn
+import Typecomb.Direct
 import Typecomb.Hadal.Tape
 import Typecomb.Lark.Emit
 import Typecomb.Lark.RegexEmit
+import Typecomb.Layout
 import Typecomb.Lex.Dfa
 import Typecomb.Lex.Rx
+import Typecomb.Lex.Swar
 
 %default total
 
@@ -149,6 +152,9 @@ auditedFiles =
   , "idris/src/Typecomb/Lex/Rx.idr"
   , "idris/src/Typecomb/Lex/Dfa.idr"
   , "idris/src/Typecomb/Lex/Scan.idr"
+  , "idris/src/Typecomb/Lex/Swar.idr"
+  , "idris/src/Typecomb/Direct.idr"
+  , "idris/src/Typecomb/Layout.idr"
   , "idris/src/Typecomb/Hadal/Tape.idr"
   , "idris/src/Typecomb/Lark/RegexEmit.idr"
   , "idris/src/Typecomb/Lark/Emit.idr"
@@ -290,7 +296,28 @@ checkCompilerWitnesses = do
   p10 <- assertTrue "SWAR primitives"
            (hasZeroByte64 0x4142004445464748 && not (hasZeroByte64 0x4142434445464748) &&
             isAllAscii64 0x4142434445464748 && not (isAllAscii64 0x8042434445464748))
-  pure (allOk [p1, p2, p3, p4, p5, p6, p7, p8, p9, p10])
+  -- SWAR scanners + Direct + Layout round-trip
+  swSrc <- sourceFromString "        foo_bar'123 -- comment line\n\"hi\\\"there\" 0x1_ff"
+  sp1 <- swarSkipSpacesIO swSrc 0 0 0 0 True
+  (idEnd, idCol) <- swarScanIdentTailIO swSrc sp1.pos sp1.col True False True
+  (eolEnd, _) <- swarScanToEolIO swSrc (idEnd + 1) (idCol + 1)
+  mStr <- swarScanPlainStringIO swSrc (eolEnd + 1) 1 0 0
+  hexVal <- parseRadixIntIO swSrc (sourceLen swSrc - 4) (sourceLen swSrc) 16
+  p11 <- assertTrue "Lex.Swar scanners"
+           (sp1.pos == 8 && sp1.col == 8 && idEnd == 19 && eolEnd == 35 && isJust mStr && hexVal == 511)
+  Just tw0 <- newTapeWriter 4 | Nothing => pure False
+  tw1 <- pushTapeTokIO tw0 1 0 0 1 (packLC 0 0) (packLC 0 1)
+  tw2 <- pushTapeTokIO tw1 2 0 1 1 (packLC 0 1) (packLC 0 2)
+  tw3 <- pushTapeTokIO tw2 1 0 2 1 (packLC 0 2) (packLC 0 3)
+  tape <- freezeTapeWriter tw3 swSrc (packLC 0 3)
+  tSent <- tapeTagIO tape 5
+  dRes <- runDirectIO {err = String} tape () (\acc, st =>
+            sepBy1IO acc reflexive st
+              (expectTagIO tape 2 (\_ => pure "sep"))
+              (\_, s => expectTagIO tape 1 (\_ => pure "item") s))
+  p12 <- assertTrue "Direct + 3-slot sentinel"
+           (tSent == TOK_END_INPUT && case dRes of Right ((), xs) => length (forget xs) == 2; Left _ => False)
+  pure (allOk [p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12])
 
 ------------------------------------------------------------------------------
 -- Entry Point

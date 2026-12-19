@@ -2419,12 +2419,15 @@ writeTapeSlot cols idx tag aux off blen slc elc = do
 
 freezeTapeDirect : HasIO io => TapeCols -> (count : Int) -> SourceBuf -> (eofLC : Bits64) -> io TokenTape
 freezeTapeDirect cols0 count src eofLC = do
-  cols <- if count >= cols0.tcCap
+  cols <- if count + 3 > cols0.tcCap
             then case !(growTapeCols cols0 count) of
               Just g  => pure g
               Nothing => pure cols0
             else pure cols0
-  writeTapeSlotNoAux cols count TOK_END_INPUT (sourceLen src) 0 eofLC eofLC
+  let eofOff = sourceLen src
+  writeTapeSlotNoAux cols count       TOK_END_INPUT eofOff 0 eofLC eofLC
+  writeTapeSlotNoAux cols (count + 1) TOK_END_INPUT eofOff 0 eofLC eofLC
+  writeTapeSlotNoAux cols (count + 2) TOK_END_INPUT eofOff 0 eofLC eofLC
   pure (MkTokenTape count cols.tcTags cols.tcAux cols.tcByteOff cols.tcByteLen cols.tcStartLC cols.tcEndLC src)
 
 ------------------------------------------------------------------------------
@@ -2529,7 +2532,7 @@ batchRun (FS0 k) ctx pos line col cnt =
         then batchRun k ctx (pos + 1) line (col + 1) cnt
         else if tag == FAST_SKIP_LF
           then batchRun k ctx (pos + 1) (line + 1) 1 cnt
-          else if cnt + 1 >= ctx.bcCols.tcCap
+          else if cnt + 3 >= ctx.bcCols.tcCap
             then do
               setInt64 ctx.bcBsc 0 (cast pos)
               setInt64 ctx.bcBsc 8 (cast line)
@@ -2980,7 +2983,7 @@ mmRun {nModes} (FS0 k) ctx pos line col cnt =
       setInt64 ctx.mcBsc 16 (cast col)
       setInt64 ctx.mcBsc 24 (cast cnt)
       pure False
-    else if cnt + 1 >= ctx.mcCols.tcCap
+    else if cnt + 3 >= ctx.mcCols.tcCap
       then do
         setInt64 ctx.mcBsc 0 (cast pos)
         setInt64 ctx.mcBsc 8 (cast line)
