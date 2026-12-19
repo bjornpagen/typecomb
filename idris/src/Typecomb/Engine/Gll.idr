@@ -873,7 +873,7 @@ finishStreamWithSource st src =
              pure (Right (MkSppfForest nodesArena st.psNextNode leoArena st.psNextLeo rootId tape))
 
 ||| Finish a pure persistent streaming `ParseState`, synthesizing a size-matched
-||| `SourceBuf` for its token spans so `Sppf.extractEvents` & `encodeSppfHdt1`
+||| `SourceBuf` for its token spans so `Sppf.extractEvents`
 ||| preserve exact byte spans.
 export
 finishStream : {nTok : Nat} -> HasIO io =>
@@ -1834,7 +1834,9 @@ rngBound rng Z = (0, rng)
 rngBound rng (S Z) = (0, rng)
 rngBound rng bound@(S _) =
   let rng1 = xorshift32Step rng
-      idx  = modNatNZ (cast rng1) bound ItIsSucc
+      -- Nat remainder uses repeated subtraction on Chez. A 32-bit draw can
+      -- take billions of steps even for a grammar with just two choices.
+      idx  = cast (the Integer (cast rng1) `mod` cast bound)
   in (idx, rng1)
 
 listNth : Nat -> List a -> Maybe a

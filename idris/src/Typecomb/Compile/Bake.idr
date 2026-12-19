@@ -12,7 +12,7 @@
 |||      inline 8-byte SWAR trivia/range/string/ident loops, 1-byte lead-byte
 |||      `case` jump tables, single-word `ConstLiteral` comparisons, direct
 |||      first-order LL(1) + tail-recursive `FoldMany` + Pratt `led` loops, and
-|||      zero heap boxing (`ActionRecognize`, `ActionHdt1`, `ActionCustom`).
+|||      zero heap boxing (`ActionRecognize`, `ActionCustom`).
 |||   3. `ModeTier0BTape` (Idris 2 dogfood mode): direct first-order parser over
 |||      flat SoA `TokenTape` `Buffer`s / `Linear.Packed` with sentinel
 |||      `TOK_END_INPUT = 255`, direct `case tag of` dispatch, single unboxed
@@ -33,7 +33,7 @@ import Typecomb.Core.BitMask
 import Typecomb.Core.Finite
 import Typecomb.Core.Prec
 import Typecomb.Core.Syn
-import Typecomb.Hadal.Tape
+import Typecomb.Core.Digest
 import Typecomb.Lex.Dfa
 import Typecomb.Lex.Rx
 
@@ -114,7 +114,6 @@ record CustomActionSpec where
 public export
 data BakeAction
   = ActionRecognize
-  | ActionHdt1
   | ActionCustom CustomActionSpec
 
 ||| Complete configuration passed to `bakeModule`.
@@ -125,7 +124,7 @@ record BakeOptions where
   target        : BakeTarget
   mode          : BakeMode
   action        : BakeAction
-  emitLarkConst : Maybe (String, String, Sha256Digest)
+  emitLarkConst : Maybe (String, Sha256Digest)
 
 ||| Closed fail-closed error sum for AOT code generation.
 public export
@@ -730,34 +729,14 @@ emitDepthPreamble =
     , "     else DS (DS (DS (DS (DS (DS (DS (DS (DS (DS (DS (DS (DS (DS (DS (DS (DS (DS (DS (DS (DS (DS (DS (DS (DS (DS (DS (DS (DS (DS (DS (DS d32)))))))))))))))))))))))))))))))"
     ]
 
-emitLarkConstants : Maybe (String, String, Sha256Digest) -> CodeBuf
-emitLarkConstants Nothing =
-  lns 0
-    [ "public export hasBakedLark : Bool"
-    , "hasBakedLark = False"
-    , "public export openaiLarkText : String"
-    , "openaiLarkText = \"\""
-    , "public export hadalLarkText : String"
-    , "hadalLarkText = \"\""
-    , "public export grammarSha256W0 : Bits64"
-    , "grammarSha256W0 = 0x0000000000000000"
-    , "public export grammarSha256W1 : Bits64"
-    , "grammarSha256W1 = 0x0000000000000000"
-    , "public export grammarSha256W2 : Bits64"
-    , "grammarSha256W2 = 0x0000000000000000"
-    , "public export grammarSha256W3 : Bits64"
-    , "grammarSha256W3 = 0x0000000000000000"
-    , "public export grammarSha256Hex : String"
-    , "grammarSha256Hex = " ++ escapeIdrisStr (sha256ToHex zeroSha256)
-    ]
-emitLarkConstants (Just (oLark, hLark, sha)) =
+emitLarkConstants : Maybe (String, Sha256Digest) -> CodeBuf
+emitLarkConstants Nothing = emptyCode
+emitLarkConstants (Just (oLark, sha)) =
   lns 0
     [ "public export hasBakedLark : Bool"
     , "hasBakedLark = True"
     , "public export openaiLarkText : String"
     , "openaiLarkText = " ++ escapeIdrisStr oLark
-    , "public export hadalLarkText : String"
-    , "hadalLarkText = " ++ escapeIdrisStr hLark
     , "public export grammarSha256W0 : Bits64"
     , "grammarSha256W0 = " ++ hex64 sha.w0
     , "public export grammarSha256W1 : Bits64"
@@ -892,7 +871,7 @@ emitStaticBufferInit =
     ]
 
 bakeStaticTablesImpl : {nTok : Nat} -> Bool -> String -> VerifiedGrammar nTok ->
-                       CompiledDfa nTok -> Maybe (String, String, Sha256Digest) -> String
+                       CompiledDfa nTok -> Maybe (String, Sha256Digest) -> String
 bakeStaticTablesImpl {nTok} includeBuf modName vg dfa mLark =
   withVerifiedGrammar vg $ \flat, _, an, mDet =>
     let bc = compileStaticGrammar flat
@@ -953,7 +932,7 @@ bakeStaticTablesImpl {nTok} includeBuf modName vg dfa mLark =
 ||| module (pure O(1) `.rodata` accessors + native `initBakedTables`).
 export
 bakeStaticTables : {nTok : Nat} -> String -> VerifiedGrammar nTok -> CompiledDfa nTok ->
-                   Maybe (String, String, Sha256Digest) -> String
+                   Maybe (String, Sha256Digest) -> String
 bakeStaticTables = bakeStaticTablesImpl True
 
 ------------------------------------------------------------------------------
@@ -1733,70 +1712,8 @@ emitFusedScanner {nTok} tgt dfa =
        ]
 
 ------------------------------------------------------------------------------
--- Action Helpers (`ActionHdt1` & `ActionCustom`)
+-- Action Helpers (`ActionCustom`)
 ------------------------------------------------------------------------------
-
-emitHdt1Preamble : BakeTarget -> Maybe (String, String, Sha256Digest) -> CodeBuf
-emitHdt1Preamble TargetBufferIO mLark =
-  let sha = case mLark of { Nothing => zeroSha256; Just (_, _, dig) => dig } in
-  lns 0
-    [ "hdt1ShaW0 : Bits64"
-    , "hdt1ShaW0 = " ++ hex64 sha.w0
-    , "hdt1ShaW1 : Bits64"
-    , "hdt1ShaW1 = " ++ hex64 sha.w1
-    , "hdt1ShaW2 : Bits64"
-    , "hdt1ShaW2 = " ++ hex64 sha.w2
-    , "hdt1ShaW3 : Bits64"
-    , "hdt1ShaW3 = " ++ hex64 sha.w3
-    , ""
-    , "emitHdt1 : Buffer -> IORef Buffer -> Bits32 -> Bits32 -> Bits32 -> Bits32 -> IO ()"
-    , "emitHdt1 ctx evRef tagId aux s e = do"
-    , "  cnt <- getInt64 ctx 16"
-    , "  cap <- getInt64 ctx 24"
-    , "  buf0 <- readIORef evRef"
-    , "  buf <- if cnt >= cap"
-    , "           then do"
-    , "             let newCap = if cap < 64 then 64 else cap + cap"
-    , "             Just nb <- newBuffer (prim__shl_Int (cast newCap) 4)"
-    , "               | Nothing => pure buf0"
-    , "             when (cnt > 0) (copyData buf0 0 (prim__shl_Int (cast cnt) 4) nb 0)"
-    , "             writeIORef evRef nb"
-    , "             setInt64 ctx 24 newCap"
-    , "             pure nb"
-    , "           else pure buf0"
-    , "  cap1 <- getInt64 ctx 24"
-    , "  when (cnt < cap1) $ do"
-    , "    let off = prim__shl_Int (cast cnt) 4"
-    , "    setBits32 buf off tagId"
-    , "    setBits32 buf (off + 4) aux"
-    , "    setBits32 buf (off + 8) s"
-    , "    setBits32 buf (off + 12) e"
-    , "    setInt64 ctx 16 (cnt + 1)"
-    , ""
-    , "finalizeHdt1 : Buffer -> IORef Buffer -> Buffer -> Int -> IO (Maybe (Buffer, Int))"
-    , "finalizeHdt1 ctx evRef srcBuf srcLen = do"
-    , "  cnt64 <- getInt64 ctx 16"
-    , "  let cnt : Int = cast cnt64"
-    , "  let safeSrc = if srcLen < 0 then 0 else srcLen"
-    , "  let evBytes = prim__shl_Int cnt 4"
-    , "  let totalBytes = 48 + evBytes + safeSrc"
-    , "  Just outBuf <- newBuffer totalBytes"
-    , "    | Nothing => pure Nothing"
-    , "  setBits32 outBuf 0 0x31544448"
-    , "  setBits32 outBuf 4 1"
-    , "  setBits64 outBuf 8 hdt1ShaW0"
-    , "  setBits64 outBuf 16 hdt1ShaW1"
-    , "  setBits64 outBuf 24 hdt1ShaW2"
-    , "  setBits64 outBuf 32 hdt1ShaW3"
-    , "  setBits32 outBuf 40 (cast cnt)"
-    , "  setBits32 outBuf 44 (cast safeSrc)"
-    , "  evBuf <- readIORef evRef"
-    , "  when (evBytes > 0) (copyData evBuf 0 evBytes outBuf 48)"
-    , "  when (safeSrc > 0) (copyData srcBuf 0 safeSrc outBuf (48 + evBytes))"
-    , "  pure (Just (outBuf, totalBytes))"
-    ]
-emitHdt1Preamble TargetPureString _ = emptyCode
-emitHdt1Preamble TargetWasmPacked _ = emptyCode
 
 emitCustomHelpers : BakeTarget -> CustomActionSpec -> CodeBuf
 emitCustomHelpers tgt spec =
@@ -1897,14 +1814,12 @@ data FusedEnd
   = FEndReturn
   | FEndTailCall String
   | FEndLedCall String Int
-  | FEndHdt1Reduce Nat Nat String (Maybe String) -- origR, origB, startByteVar, Just ledCallPrefix | Nothing
   | FEndCustomReduce Nat Nat (Maybe String)      -- origR, origB, Just ledCallPrefix | Nothing
 
 isFusedSimpleReturn : FusedEnd -> Bool
 isFusedSimpleReturn FEndReturn                 = True
 isFusedSimpleReturn (FEndTailCall _)           = False
 isFusedSimpleReturn (FEndLedCall _ _)          = False
-isFusedSimpleReturn (FEndHdt1Reduce _ _ _ _)   = False
 isFusedSimpleReturn (FEndCustomReduce _ _ _)   = False
 
 emitFusedRecFinish : BakeTarget -> Nat -> String -> String -> FusedEnd -> CodeBuf
@@ -1914,8 +1829,6 @@ emitFusedRecFinish _ ind kV eV (FEndTailCall pfx) =
   ln ind (pfx ++ " " ++ kV ++ " " ++ eV)
 emitFusedRecFinish _ ind kV eV (FEndLedCall pfx oBr) =
   ln ind (pfx ++ " " ++ kV ++ " " ++ eV ++ " " ++ show oBr)
-emitFusedRecFinish tgt ind kV eV (FEndHdt1Reduce _ _ _ _) =
-  ln ind (retExpr tgt ("packTok " ++ eV ++ " " ++ kV))
 emitFusedRecFinish tgt ind kV eV (FEndCustomReduce _ _ _) =
   ln ind (retExpr tgt ("packTok " ++ eV ++ " " ++ kV))
 
@@ -2127,118 +2040,6 @@ emitFusedRecSeq tgt g an allowInl kf ind step kV eV (sym :: rest) endSpec =
                 <+> ln (ind + 2) "else (-1)"
        SymControl _ => emitFusedRecSeq tgt g an allowInl kf ind step kV eV rest endSpec
 
--- Emit a linear sequence of `FlatSym`s for Tier-0A Fused `ActionHdt1` (`TargetBufferIO`).
-emitFusedHdt1SeqIO : {nTok : Nat} -> (g : FlatGrammar nTok) ->
-                     Maybe Int -> Nat -> Nat -> String -> String ->
-                     List (FlatSym nTok g.nStates) -> FusedEnd -> CodeBuf
-emitFusedHdt1SeqIO _ _ ind _ kV eV [] endSpec = case endSpec of
-  FEndHdt1Reduce origR origB sbV mLed =>
-    let tailL = case mLed of
-                  Nothing    => "pure (packTok " ++ eV ++ " " ++ kV ++ ")"
-                  Just ledPx => ledPx ++ " " ++ kV ++ " " ++ eV ++ " " ++ sbV ++ " " ++ show (cast {to = Int} origB)
-    in lns ind
-         [ "eb64 <- getInt64 ctx 8"
-         , "let sb32 : Bits32 = cast " ++ sbV
-         , "let eb32 : Bits32 = if eb64 < " ++ sbV ++ " then sb32 else cast eb64"
-         , "emitHdt1 ctx evRef " ++ hex32 (reduceTag32 origR) ++ " " ++ show (cast {to = Int} origB) ++ " sb32 eb32"
-         , tailL
-         ]
-  FEndReturn               => ln ind ("pure (packTok " ++ eV ++ " " ++ kV ++ ")")
-  FEndTailCall _           => ln ind ("pure (packTok " ++ eV ++ " " ++ kV ++ ")")
-  FEndLedCall _ _          => ln ind ("pure (packTok " ++ eV ++ " " ++ kV ++ ")")
-  FEndCustomReduce _ _ _   => ln ind ("pure (packTok " ++ eV ++ " " ++ kV ++ ")")
-emitFusedHdt1SeqIO g kf ind step kV eV (sym :: rest) endSpec =
-  let pkV = "pk" ++ show step
-      kN  = "k" ++ show step
-      eN  = "e" ++ show step
-      sV  = "ts" ++ show step
-  in case sym of
-       SymTok tid =>
-         let wantK = intOf tid
-             skipC = case kf of { Just k0 => k0 == wantK; Nothing => False }
-             consumeBlk : Nat -> CodeBuf
-             consumeBlk i0 =
-               lns i0
-                 [ sV ++ " <- getInt64 ctx 0"
-                 , "emitHdt1 ctx evRef " ++ show wantK ++ " 0 (cast " ++ sV ++ ") (cast " ++ eV ++ ")"
-                 , "setInt64 ctx 8 (cast " ++ eV ++ ")"
-                 , pkV ++ " <- scanNextCtx dF src len ctx " ++ eV
-                 , "if " ++ pkV ++ " < 0"
-                 , "  then pure (-1)"
-                 , "  else do"
-                 , "    let " ++ kN ++ " = tokKindOf " ++ pkV
-                 , "    let " ++ eN ++ " = tokEndOf " ++ pkV
-                 ] <+> emitFusedHdt1SeqIO g Nothing (i0 + 4) (S step) kN eN rest endSpec
-         in if skipC then consumeBlk ind
-            else lns ind ["if " ++ kV ++ " == " ++ show wantK, "  then do"]
-                 <+> consumeBlk (ind + 4)
-                 <+> ln (ind + 2) "else pure (-1)"
-       SymCall target =>
-         let callE = "parseS_" ++ show (intOf target) ++ " dF nh nl src len ctx evRef " ++ kV ++ " " ++ eV in
-         lns ind
-           [ pkV ++ " <- " ++ callE
-           , "if " ++ pkV ++ " < 0"
-           , "  then pure (-1)"
-           , "  else do"
-           , "    let " ++ kN ++ " = tokKindOf " ++ pkV
-           , "    let " ++ eN ++ " = tokEndOf " ++ pkV
-           ] <+> emitFusedHdt1SeqIO g Nothing (ind + 4) (S step) kN eN rest endSpec
-       SymGuard pos mask =>
-         lns ind ["if " ++ emitGuardCondExpr pos kV mask, "  then do"]
-         <+> emitFusedHdt1SeqIO g kf (ind + 4) (S step) kV eV rest endSpec
-         <+> ln (ind + 2) "else pure (-1)"
-       SymControl _ => emitFusedHdt1SeqIO g kf ind step kV eV rest endSpec
-
--- Emit a linear sequence of `FlatSym`s for Tier-0A Fused `ActionHdt1` (Pure targets).
-emitFusedHdt1SeqPure : {nTok : Nat} -> (g : FlatGrammar nTok) ->
-                       Maybe Int -> Nat -> Nat ->
-                       String -> String -> String -> String -> String ->
-                       List (FlatSym nTok g.nStates) -> FusedEnd -> CodeBuf
-emitFusedHdt1SeqPure _ _ ind _ kV sV eV leV evV [] endSpec = case endSpec of
-  FEndHdt1Reduce origR origB sbV mLed =>
-    let evTuple = "(" ++ hex32 (reduceTag32 origR) ++ ", " ++ show (cast {to = Int} origB) ++ ", cast " ++ sbV ++ ", cast (if " ++ leV ++ " < " ++ sbV ++ " then " ++ sbV ++ " else " ++ leV ++ "))"
-        nextEv  = "(" ++ evV ++ " :< " ++ evTuple ++ ")"
-    in case mLed of
-         Nothing    => ln ind ("Just (" ++ kV ++ ", " ++ sV ++ ", " ++ eV ++ ", " ++ leV ++ ", " ++ nextEv ++ ")")
-         Just ledPx => ln ind (ledPx ++ " " ++ kV ++ " " ++ sV ++ " " ++ eV ++ " " ++ leV ++ " " ++ sbV ++ " " ++ show (cast {to = Int} origB) ++ " " ++ nextEv)
-  FEndReturn             => ln ind ("Just (" ++ kV ++ ", " ++ sV ++ ", " ++ eV ++ ", " ++ leV ++ ", " ++ evV ++ ")")
-  FEndTailCall _         => ln ind ("Just (" ++ kV ++ ", " ++ sV ++ ", " ++ eV ++ ", " ++ leV ++ ", " ++ evV ++ ")")
-  FEndLedCall _ _        => ln ind ("Just (" ++ kV ++ ", " ++ sV ++ ", " ++ eV ++ ", " ++ leV ++ ", " ++ evV ++ ")")
-  FEndCustomReduce _ _ _ => ln ind ("Just (" ++ kV ++ ", " ++ sV ++ ", " ++ eV ++ ", " ++ leV ++ ", " ++ evV ++ ")")
-emitFusedHdt1SeqPure g kf ind step kV sV eV leV evV (sym :: rest) endSpec =
-  let kN  = "k" ++ show step
-      sN  = "s" ++ show step
-      eN  = "e" ++ show step
-      leN = "le" ++ show step
-      evN = "ev" ++ show step
-  in case sym of
-       SymTok tid =>
-         let wantK = intOf tid
-             skipC = case kf of { Just k0 => k0 == wantK; Nothing => False }
-             consumeBlk : Nat -> CodeBuf
-             consumeBlk i0 =
-               lns i0
-                 [ "let " ++ evN ++ " = " ++ evV ++ " :< (" ++ show wantK ++ ", 0, cast " ++ sV ++ ", cast " ++ eV ++ ")"
-                 , "    (" ++ kN ++ ", " ++ sN ++ ", " ++ eN ++ ") = scanNextSpan dF src len " ++ eV
-                 , "in if " ++ kN ++ " < 0 then Nothing else"
-                 ] <+> emitFusedHdt1SeqPure g Nothing (i0 + 2) (S step) kN sN eN eV evN rest endSpec
-         in if skipC then consumeBlk ind
-            else lns ind ["if " ++ kV ++ " == " ++ show wantK, "  then"]
-                 <+> consumeBlk (ind + 4)
-                 <+> ln (ind + 2) "else Nothing"
-       SymCall target =>
-         let callE = "parseS_" ++ show (intOf target) ++ " dF nh nl src len " ++ kV ++ " " ++ sV ++ " " ++ eV ++ " " ++ leV ++ " " ++ evV in
-         lns ind
-           [ "case " ++ callE ++ " of"
-           , "  Nothing => Nothing"
-           , "  Just (" ++ kN ++ ", " ++ sN ++ ", " ++ eN ++ ", " ++ leN ++ ", " ++ evN ++ ") =>"
-           ] <+> emitFusedHdt1SeqPure g Nothing (ind + 4) (S step) kN sN eN leN evN rest endSpec
-       SymGuard pos mask =>
-         lns ind ["if " ++ emitGuardCondExpr pos kV mask ++ " then"]
-         <+> emitFusedHdt1SeqPure g kf (ind + 2) (S step) kV sV eV leV evV rest endSpec
-         <+> ln ind "else Nothing"
-       SymControl _ => emitFusedHdt1SeqPure g kf ind step kV sV eV leV evV rest endSpec
-
 isUnitCustomState : {nTok : Nat} -> (g : FlatGrammar nTok) -> AnalysisResult nTok g.nStates ->
                     CustomActionSpec -> Fin g.nStates -> Bool
 isUnitCustomState g an spec stFin =
@@ -2257,7 +2058,6 @@ emitFusedCustomSeqIO g _ spec isUnit _ ind _ kV eV args [] endSpec =
            FEndTailCall pfx             => ln ind (pfx ++ " " ++ kV ++ " " ++ eV)
            FEndCustomReduce _ _ (Just _) => ln ind "pure (-1)"
            FEndLedCall _ _              => ln ind "pure (-1)"
-           FEndHdt1Reduce _ _ _ _       => ln ind "pure (-1)"
     else case endSpec of
            FEndCustomReduce origR origB mLed =>
              let valE = applyBranchActionExpr g spec origR origB (args <>> []) in
@@ -2267,7 +2067,6 @@ emitFusedCustomSeqIO g _ spec isUnit _ ind _ kV eV args [] endSpec =
            FEndReturn               => ln ind "pure Nothing"
            FEndTailCall _           => ln ind "pure Nothing"
            FEndLedCall _ _          => ln ind "pure Nothing"
-           FEndHdt1Reduce _ _ _ _   => ln ind "pure Nothing"
 emitFusedCustomSeqIO g an spec isUnit kf ind step kV eV args (sym :: rest) endSpec =
   let pkV      = "pk" ++ show step
       kN       = "k" ++ show step
@@ -2349,7 +2148,6 @@ emitFusedCustomSeqPure g spec _ ind _ kV sV eV args [] endSpec = case endSpec of
   FEndReturn               => ln ind "Nothing"
   FEndTailCall _           => ln ind "Nothing"
   FEndLedCall _ _          => ln ind "Nothing"
-  FEndHdt1Reduce _ _ _ _   => ln ind "Nothing"
 emitFusedCustomSeqPure g spec kf ind step kV sV eV args (sym :: rest) endSpec =
   let kN = "k" ++ show step
       sN = "s" ++ show step
@@ -2481,140 +2279,6 @@ emitFusedRecState {nTok} tgt g an stFin =
                     in MkDispatchArm ks ("br_" ++ show stIdx ++ "_" ++ show br.branchIdx)
                          (wrapDo 0 (emitFusedRecSeq tgt g an True kf bInd 0 "curTok" "tokE" br.rhs FEndReturn))
               in hdr <+> emitKeyDispatch False 4 "curTok" rTy (retExpr tgt "(-1)") (map mkArm paired)
-
--- Top-level Tier-0A Fused `ActionHdt1` state emitter (`TargetBufferIO`).
-emitFusedHdt1StateIO : {nTok : Nat} -> (g : FlatGrammar nTok) ->
-                       AnalysisResult nTok g.nStates -> Fin g.nStates -> CodeBuf
-emitFusedHdt1StateIO {nTok} g an stFin =
-  let stRec  = index stFin g.states
-      stIdx  = finToInt stFin
-      fnName = "parseS_" ++ show stIdx
-      eofKey : Int = cast nTok
-      paired = zipBranches stRec.branches (index stFin an.branchPredict)
-  in if index stFin an.isPrattState then
-       let ledFn = "parsePrattLed_" ++ show stIdx
-           nuds  = mapMaybe (\(br, pm) => case bakeSplitLeadingSelf g.states stRec.origRule br.rhs of { Nothing => Just (br, pm); Just _ => Nothing }) paired
-           leds  = mapMaybe (\(br, _)  => case bakeSplitLeadingSelf g.states stRec.origRule br.rhs of { Just (lSt, suf) => Just (br, lSt, suf, bakeLedFirst an.nullableState an.firstState suf); Nothing => Nothing }) paired
-           mkNud : (FlatBranch nTok g.nStates, BitMask nTok) -> DispatchArm
-           mkNud (br, pm) =
-             let ks = branchDispatchKeys eofKey br pm
-                 kf = singleKey ks
-                 (core, _) = splitTrailSyms br.rhs
-                 endS = FEndHdt1Reduce br.origRule br.origBranch "sb0" (Just (ledFn ++ " dF nh nl dF dF src len ctx evRef"))
-             in MkDispatchArm ks ("nud_" ++ show stIdx ++ "_" ++ show br.branchIdx)
-                  (ln 0 "do" <+> emitFusedHdt1SeqIO g kf 2 0 "curTok" "tokE" core endS)
-           mkLed : (FlatBranch nTok g.nStates, StateId g.nStates, List (FlatSym nTok g.nStates), BitMask nTok) -> DispatchArm
-           mkLed (br, lSt, suf, lm) =
-             let ks = map finToInt (toFins lm)
-                 kf = singleKey ks
-                 (core, _) = splitTrailSyms suf
-                 endS = FEndHdt1Reduce br.origRule br.origBranch "sb0" (Just (ledFn ++ " dF nh nl lh ll src len ctx evRef"))
-                 runBlk : Nat -> CodeBuf
-                 runBlk i0 = ln i0 "do" <+> emitFusedHdt1SeqIO g kf (i0 + 2) 0 "curTok" "tokE" core endS
-                 body = case prattAdmitCond g stRec lSt "lastBr" of
-                          Nothing   => runBlk 0
-                          Just cond => lns 0 ["if " ++ cond, "  then"] <+> runBlk 4 <+> ln 2 "else pure (packTok tokE curTok)"
-             in MkDispatchArm ks ("led_" ++ show stIdx ++ "_" ++ show br.branchIdx) body
-       in joinBlocks
-            [ lns 2
-                [ fnName ++ " : Depth -> Depth -> Depth -> Buffer -> Int -> Buffer -> IORef Buffer -> Int -> Int -> IO Int"
-                , fnName ++ " _ DZ _ _ _ _ _ _ _ = pure (-1)"
-                , fnName ++ " dF (DS nh) DZ src len ctx evRef curTok tokE = " ++ fnName ++ " dF nh dF src len ctx evRef curTok tokE"
-                , fnName ++ " dF nh (DS nl) src len ctx evRef curTok tokE = do"
-                , "  sb0 <- getInt64 ctx 0"
-                ] <+> emitKeyDispatch True 4 "curTok" "IO Int" "pure (-1)" (map mkNud nuds)
-            , lns 2
-                [ ledFn ++ " : Depth -> Depth -> Depth -> Depth -> Depth -> Buffer -> Int -> Buffer -> IORef Buffer -> Int -> Int -> Int64 -> Int -> IO Int"
-                , ledFn ++ " _ _ _ DZ _ _ _ _ _ curTok tokE _ _ = pure (packTok tokE curTok)"
-                , ledFn ++ " dF nh nl (DS lh) DZ src len ctx evRef curTok tokE sb0 lastBr = " ++ ledFn ++ " dF nh nl lh dF src len ctx evRef curTok tokE sb0 lastBr"
-                , ledFn ++ " dF nh nl lh (DS ll) src len ctx evRef curTok tokE sb0 lastBr ="
-                ] <+> emitKeyDispatch False 4 "curTok" "IO Int" "pure (packTok tokE curTok)" (map mkLed leds)
-            ]
-     else
-       let hdr = lns 2
-             [ fnName ++ " : Depth -> Depth -> Depth -> Buffer -> Int -> Buffer -> IORef Buffer -> Int -> Int -> IO Int"
-             , fnName ++ " _ DZ _ _ _ _ _ _ _ = pure (-1)"
-             , fnName ++ " dF (DS nh) DZ src len ctx evRef curTok tokE = " ++ fnName ++ " dF nh dF src len ctx evRef curTok tokE"
-             , fnName ++ " dF nh (DS nl) src len ctx evRef curTok tokE = do"
-             , "  sb0 <- getInt64 ctx 0"
-             ]
-       in case paired of
-            [(br, _)] => hdr <+> emitFusedHdt1SeqIO g Nothing 4 0 "curTok" "tokE" br.rhs (FEndHdt1Reduce br.origRule br.origBranch "sb0" Nothing)
-            _ =>
-              let mkArm : (FlatBranch nTok g.nStates, BitMask nTok) -> DispatchArm
-                  mkArm (br, pm) =
-                    let ks = branchDispatchKeys eofKey br pm
-                        kf = singleKey ks
-                    in MkDispatchArm ks ("br_" ++ show stIdx ++ "_" ++ show br.branchIdx)
-                         (ln 0 "do" <+> emitFusedHdt1SeqIO g kf 2 0 "curTok" "tokE" br.rhs (FEndHdt1Reduce br.origRule br.origBranch "sb0" Nothing))
-              in hdr <+> emitKeyDispatch True 4 "curTok" "IO Int" "pure (-1)" (map mkArm paired)
-
--- Top-level Tier-0A Fused `ActionHdt1` state emitter (Pure targets).
-emitFusedHdt1StatePure : {nTok : Nat} -> BakeTarget -> (g : FlatGrammar nTok) ->
-                         AnalysisResult nTok g.nStates -> Fin g.nStates -> CodeBuf
-emitFusedHdt1StatePure {nTok} tgt g an stFin =
-  let stRec  = index stFin g.states
-      stIdx  = finToInt stFin
-      fnName = "parseS_" ++ show stIdx
-      sTy    = srcParamTy tgt
-      eofKey : Int = cast nTok
-      retTy  = "Maybe (Int, Int, Int, Int, SnocList (Bits32, Bits32, Bits32, Bits32))"
-      paired = zipBranches stRec.branches (index stFin an.branchPredict)
-  in if index stFin an.isPrattState then
-       let ledFn = "parsePrattLed_" ++ show stIdx
-           nuds  = mapMaybe (\(br, pm) => case bakeSplitLeadingSelf g.states stRec.origRule br.rhs of { Nothing => Just (br, pm); Just _ => Nothing }) paired
-           leds  = mapMaybe (\(br, _)  => case bakeSplitLeadingSelf g.states stRec.origRule br.rhs of { Just (lSt, suf) => Just (br, lSt, suf, bakeLedFirst an.nullableState an.firstState suf); Nothing => Nothing }) paired
-           mkNud : (FlatBranch nTok g.nStates, BitMask nTok) -> DispatchArm
-           mkNud (br, pm) =
-             let ks = branchDispatchKeys eofKey br pm
-                 kf = singleKey ks
-                 (core, _) = splitTrailSyms br.rhs
-                 endS = FEndHdt1Reduce br.origRule br.origBranch "tokS" (Just (ledFn ++ " dF nh nl dF dF src len"))
-             in MkDispatchArm ks ("nud_" ++ show stIdx ++ "_" ++ show br.branchIdx)
-                  (emitFusedHdt1SeqPure g kf 0 0 "curTok" "tokS" "tokE" "lastE" "evs" core endS)
-           mkLed : (FlatBranch nTok g.nStates, StateId g.nStates, List (FlatSym nTok g.nStates), BitMask nTok) -> DispatchArm
-           mkLed (br, lSt, suf, lm) =
-             let ks = map finToInt (toFins lm)
-                 kf = singleKey ks
-                 (core, _) = splitTrailSyms suf
-                 endS = FEndHdt1Reduce br.origRule br.origBranch "sb0" (Just (ledFn ++ " dF nh nl lh ll src len"))
-                 body = case prattAdmitCond g stRec lSt "lastBr" of
-                          Nothing   => emitFusedHdt1SeqPure g kf 0 0 "curTok" "tokS" "tokE" "lastE" "evs" core endS
-                          Just cond => lns 0 ["if " ++ cond ++ " then"]
-                                       <+> emitFusedHdt1SeqPure g kf 2 0 "curTok" "tokS" "tokE" "lastE" "evs" core endS
-                                       <+> ln 0 "else Just (curTok, tokS, tokE, lastE, evs)"
-             in MkDispatchArm ks ("led_" ++ show stIdx ++ "_" ++ show br.branchIdx) body
-       in joinBlocks
-            [ lns 2
-                [ fnName ++ " : Depth -> Depth -> Depth -> " ++ sTy ++ " -> Int -> Int -> Int -> Int -> Int -> SnocList (Bits32, Bits32, Bits32, Bits32) -> " ++ retTy
-                , fnName ++ " _ DZ _ _ _ _ _ _ _ _ = Nothing"
-                , fnName ++ " dF (DS nh) DZ src len curTok tokS tokE lastE evs = " ++ fnName ++ " dF nh dF src len curTok tokS tokE lastE evs"
-                , fnName ++ " dF nh (DS nl) src len curTok tokS tokE lastE evs ="
-                ] <+> emitKeyDispatch False 4 "curTok" retTy "Nothing" (map mkNud nuds)
-            , lns 2
-                [ ledFn ++ " : Depth -> Depth -> Depth -> Depth -> Depth -> " ++ sTy ++ " -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> SnocList (Bits32, Bits32, Bits32, Bits32) -> " ++ retTy
-                , ledFn ++ " _ _ _ DZ _ _ _ curTok tokS tokE lastE _ _ evs = Just (curTok, tokS, tokE, lastE, evs)"
-                , ledFn ++ " dF nh nl (DS lh) DZ src len curTok tokS tokE lastE sb0 lastBr evs = " ++ ledFn ++ " dF nh nl lh dF src len curTok tokS tokE lastE sb0 lastBr evs"
-                , ledFn ++ " dF nh nl lh (DS ll) src len curTok tokS tokE lastE sb0 lastBr evs ="
-                ] <+> emitKeyDispatch False 4 "curTok" retTy "Just (curTok, tokS, tokE, lastE, evs)" (map mkLed leds)
-            ]
-     else
-       let hdr = lns 2
-             [ fnName ++ " : Depth -> Depth -> Depth -> " ++ sTy ++ " -> Int -> Int -> Int -> Int -> Int -> SnocList (Bits32, Bits32, Bits32, Bits32) -> " ++ retTy
-             , fnName ++ " _ DZ _ _ _ _ _ _ _ _ = Nothing"
-             , fnName ++ " dF (DS nh) DZ src len curTok tokS tokE lastE evs = " ++ fnName ++ " dF nh dF src len curTok tokS tokE lastE evs"
-             , fnName ++ " dF nh (DS nl) src len curTok tokS tokE lastE evs ="
-             ]
-       in case paired of
-            [(br, _)] => hdr <+> emitFusedHdt1SeqPure g Nothing 4 0 "curTok" "tokS" "tokE" "lastE" "evs" br.rhs (FEndHdt1Reduce br.origRule br.origBranch "tokS" Nothing)
-            _ =>
-              let mkArm : (FlatBranch nTok g.nStates, BitMask nTok) -> DispatchArm
-                  mkArm (br, pm) =
-                    let ks = branchDispatchKeys eofKey br pm
-                        kf = singleKey ks
-                    in MkDispatchArm ks ("br_" ++ show stIdx ++ "_" ++ show br.branchIdx)
-                         (emitFusedHdt1SeqPure g kf 0 0 "curTok" "tokS" "tokE" "lastE" "evs" br.rhs (FEndHdt1Reduce br.origRule br.origBranch "tokS" Nothing))
-              in hdr <+> emitKeyDispatch False 4 "curTok" retTy "Nothing" (map mkArm paired)
 
 -- Top-level Tier-0A Fused `ActionCustom` state emitter (`TargetBufferIO`).
 emitFusedCustomStateIO : {nTok : Nat} -> CustomActionSpec -> (g : FlatGrammar nTok) ->
@@ -2760,10 +2424,6 @@ emitFusedParserState : {nTok : Nat} -> BakeTarget -> BakeAction -> (g : FlatGram
 emitFusedParserState tgt action g an stFin =
   case action of
     ActionRecognize => emitFusedRecState tgt g an stFin
-    ActionHdt1 => case tgt of
-      TargetBufferIO   => emitFusedHdt1StateIO g an stFin
-      TargetPureString => emitFusedHdt1StatePure tgt g an stFin
-      TargetWasmPacked => emitFusedHdt1StatePure tgt g an stFin
     ActionCustom spec => case tgt of
       TargetBufferIO   => emitFusedCustomStateIO spec g an stFin
       TargetPureString => emitFusedCustomStatePure tgt spec g an stFin
@@ -2815,52 +2475,6 @@ emitFusedEntrypoints {nTok} tgt action g an =
            , "  in if pk0 < 0 then (-1)"
            , "     else let pk1 = " ++ entryFn ++ " d d d src len (tokKindOf pk0) (tokEndOf pk0)"
            , "          in if pk1 >= 0 && tokKindOf pk1 == " ++ eofS ++ " then tokEndOf pk1 else (-1)"
-           ]
-       ActionHdt1 => case tgt of
-         TargetBufferIO => lns 0
-           [ "parseHdt1IO : Buffer -> Int -> IO (Maybe (Buffer, Int))"
-           , "parseHdt1IO src len = do"
-           , "  let d = makeDepth64 1"
-           , "  let initCap = max 256 (len + 64)"
-           , "  Just ctx <- newBuffer 64 | Nothing => pure Nothing"
-           , "  Just evBuf0 <- newBuffer (prim__shl_Int initCap 4) | Nothing => pure Nothing"
-           , "  setInt64 ctx 0 0"
-           , "  setInt64 ctx 8 0"
-           , "  setInt64 ctx 16 0"
-           , "  setInt64 ctx 24 (cast initCap)"
-           , "  evRef <- newIORef evBuf0"
-           , "  pk0 <- scanNextCtx d src len ctx 0"
-           , "  if pk0 < 0"
-           , "    then pure Nothing"
-           , "    else do"
-           , "      pk1 <- " ++ entryFn ++ " d d d src len ctx evRef (tokKindOf pk0) (tokEndOf pk0)"
-           , "      if pk1 >= 0 && tokKindOf pk1 == " ++ eofS
-           , "        then finalizeHdt1 ctx evRef src len"
-           , "        else pure Nothing"
-           , ""
-           , "export"
-           , "parseHdt1 : HasIO io => Buffer -> Int -> io (Maybe (Buffer, Int))"
-           , "parseHdt1 src len = liftIO (parseHdt1IO src len)"
-           ]
-         TargetPureString => lns 0
-           [ "public export"
-           , "parseHdt1Events : String -> Maybe (List (Bits32, Bits32, Bits32, Bits32))"
-           , "parseHdt1Events src ="
-           , "  let d = makeDepth64 1; len = strLength src; (k0, s0, e0) = scanNextSpan d src len 0"
-           , "  in if k0 < 0 then Nothing"
-           , "     else case " ++ entryFn ++ " d d d src len k0 s0 e0 0 [<] of"
-           , "            Nothing => Nothing"
-           , "            Just (k1, _, _, _, evs) => if k1 == " ++ eofS ++ " then Just (evs <>> []) else Nothing"
-           ]
-         TargetWasmPacked => lns 0
-           [ "public export"
-           , "parseHdt1Events : Packed -> Maybe (List (Bits32, Bits32, Bits32, Bits32))"
-           , "parseHdt1Events src ="
-           , "  let d = makeDepth64 1; len = remaining (cursor src); (k0, s0, e0) = scanNextSpan d src len 0"
-           , "  in if k0 < 0 then Nothing"
-           , "     else case " ++ entryFn ++ " d d d src len k0 s0 e0 0 [<] of"
-           , "            Nothing => Nothing"
-           , "            Just (k1, _, _, _, evs) => if k1 == " ++ eofS ++ " then Just (evs <>> []) else Nothing"
            ]
        ActionCustom spec =>
          let rT = trim spec.resultTy
@@ -2958,13 +2572,10 @@ emitFusedEntrypoints {nTok} tgt action g an =
                 ]
 
 fusedTargetImports : BakeTarget -> BakeAction -> List String
-fusedTargetImports TargetBufferIO ActionHdt1      = ["Data.Bits", "Data.Buffer", "Data.IORef"]
 fusedTargetImports TargetBufferIO ActionRecognize = ["Data.Bits", "Data.Buffer"]
 fusedTargetImports TargetBufferIO (ActionCustom s) = ["Data.Bits", "Data.Buffer"] ++ s.imports
-fusedTargetImports TargetPureString ActionHdt1      = ["Data.Bits", "Data.String", "Data.SnocList"]
 fusedTargetImports TargetPureString ActionRecognize = ["Data.Bits", "Data.String"]
 fusedTargetImports TargetPureString (ActionCustom s) = ["Data.Bits", "Data.String"] ++ s.imports
-fusedTargetImports TargetWasmPacked ActionHdt1      = ["Data.Bits", "Linear.Packed", "Data.SnocList"]
 fusedTargetImports TargetWasmPacked ActionRecognize = ["Data.Bits", "Linear.Packed"]
 fusedTargetImports TargetWasmPacked (ActionCustom s) = ["Data.Bits", "Linear.Packed"] ++ s.imports
 
@@ -2998,7 +2609,6 @@ bakeTier0AFusedImpl {nTok} opts g an dfa =
       larkBlk = case opts.emitLarkConst of { Nothing => emptyCode; Just _ => emitLarkConstants opts.emitLarkConst }
       actBlk  = case act of
         ActionRecognize   => emptyCode
-        ActionHdt1        => emitHdt1Preamble tgt opts.emitLarkConst
         ActionCustom spec => emitCustomHelpers tgt spec
       parserBlk = ln 0 "mutual" <+> joinBlocks (map (emitFusedParserState tgt act g an) (allFinsList g.nStates))
   in renderCode (joinBlocks
@@ -3086,14 +2696,12 @@ data TapeEnd
   = TEndReturn
   | TEndLoopCall String
   | TEndLedCall String Int
-  | TEndHdt1Reduce Nat Nat String (Maybe (String, String, Int)) -- origR, origB, startPosV, Just (ledPfx, startPosPass, origB)
   | TEndCustomReduce Nat Nat (Maybe (String, Int))
 
 isTapeSimpleReturn : TapeEnd -> Bool
 isTapeSimpleReturn TEndReturn                 = True
 isTapeSimpleReturn (TEndLoopCall _)           = False
 isTapeSimpleReturn (TEndLedCall _ _)          = False
-isTapeSimpleReturn (TEndHdt1Reduce _ _ _ _)   = False
 isTapeSimpleReturn (TEndCustomReduce _ _ _)   = False
 
 emitTapeRecFinish : BakeTarget -> Bool -> Nat -> String -> String -> TapeEnd -> CodeBuf
@@ -3102,7 +2710,6 @@ emitTapeRecFinish _ usesLay ind posV colV (TEndLoopCall pfx) =
   ln ind (pfx ++ " " ++ posV ++ (if usesLay then " " ++ colV else ""))
 emitTapeRecFinish _ usesLay ind posV colV (TEndLedCall pfx oBr) =
   ln ind (pfx ++ " " ++ posV ++ (if usesLay then " " ++ colV else "") ++ " " ++ show oBr)
-emitTapeRecFinish tgt _ ind posV _ (TEndHdt1Reduce _ _ _ _) = ln ind (retExpr tgt posV)
 emitTapeRecFinish tgt _ ind posV _ (TEndCustomReduce _ _ _) = ln ind (retExpr tgt posV)
 
 emitTapeRecSeq : {nTok : Nat} -> BakeTarget -> (g : FlatGrammar nTok) ->
@@ -3164,77 +2771,6 @@ emitTapeRecSeq tgt g kf ind step posV colV (sym :: rest) endS =
          Hide         => emitTapeRecSeq tgt g kf ind step posV colV rest endS
          EmitSide _   => emitTapeRecSeq tgt g kf ind step posV colV rest endS
 
-emitTapeHdt1SeqIO : {nTok : Nat} -> (g : FlatGrammar nTok) ->
-                    Maybe Int -> Nat -> Nat -> String -> String ->
-                    List (FlatSym nTok g.nStates) -> TapeEnd -> CodeBuf
-emitTapeHdt1SeqIO g _ ind _ posV colV [] endS = case endS of
-  TEndHdt1Reduce origR origB startPV mLed =>
-    let layPass = if g.usesLayout then " " ++ colV else ""
-        tailL = case mLed of
-                  Nothing                 => "pure " ++ posV
-                  Just (ledPfx, spV, oBr) => ledPfx ++ " " ++ posV ++ layPass ++ " " ++ spV ++ " " ++ show oBr
-    in lns ind
-         [ "sb32 <- getBits32 byteOff (prim__shl_Int " ++ startPV ++ " 2)"
-         , "eb32 <- if " ++ posV ++ " > " ++ startPV
-         , "          then do"
-         , "            let lastSh = prim__shl_Int (" ++ posV ++ " - 1) 2"
-         , "            lo <- getBits32 byteOff lastSh"
-         , "            ll <- getBits32 byteLen lastSh"
-         , "            pure (lo + ll)"
-         , "          else pure sb32"
-         , "emitHdt1 ctx evRef " ++ hex32 (reduceTag32 origR) ++ " " ++ show (cast {to = Int} origB) ++ " sb32 eb32"
-         , tailL
-         ]
-  TEndReturn             => ln ind ("pure " ++ posV)
-  TEndLoopCall _         => ln ind ("pure " ++ posV)
-  TEndLedCall _ _        => ln ind ("pure " ++ posV)
-  TEndCustomReduce _ _ _ => ln ind ("pure " ++ posV)
-emitTapeHdt1SeqIO g kf ind step posV colV (sym :: rest) endS =
-  let pN = "p" ++ show step
-      tN = "tg" ++ show step
-      cN = "lc" ++ show step
-      aV = "ax" ++ show step
-      sV = "bo" ++ show step
-      lV = "bl" ++ show step
-      layArgs = if g.usesLayout then " startLC" else ""
-      layCall = if g.usesLayout then " " ++ colV else ""
-  in case sym of
-       SymTok tid =>
-         let wantK = intOf tid
-             skipC = case kf of { Just k0 => k0 == wantK; Nothing => False }
-             emitTok : Nat -> CodeBuf
-             emitTok i0 =
-               lns i0
-                 [ "let sh2_" ++ show step ++ " = prim__shl_Int " ++ posV ++ " 2"
-                 , aV ++ " <- getBits32 aux sh2_" ++ show step
-                 , sV ++ " <- getBits32 byteOff sh2_" ++ show step
-                 , lV ++ " <- getBits32 byteLen sh2_" ++ show step
-                 , "emitHdt1 ctx evRef " ++ show wantK ++ " " ++ aV ++ " " ++ sV ++ " (" ++ sV ++ " + " ++ lV ++ ")"
-                 ] <+> emitTapeHdt1SeqIO g Nothing i0 (S step) ("(" ++ posV ++ " + 1)") colV rest endS
-         in if skipC then emitTok ind
-            else lns ind [tN ++ " <- getBits8 tags " ++ posV, "if " ++ tN ++ " == " ++ show wantK, "  then do"]
-                 <+> emitTok (ind + 4)
-                 <+> ln (ind + 2) "else pure (-1)"
-       SymCall target =>
-         let callE = "parseS_" ++ show (intOf target) ++ " dF nh nl tags aux byteOff byteLen" ++ layArgs ++ " ctx evRef " ++ posV ++ layCall in
-         lns ind [pN ++ " <- " ++ callE, "if " ++ pN ++ " < 0", "  then pure (-1)", "  else do"]
-         <+> emitTapeHdt1SeqIO g Nothing (ind + 4) (S step) pN colV rest endS
-       SymGuard pos mask =>
-         lns ind [tN ++ " <- getBits8 tags " ++ posV, "if " ++ emitGuardCondExpr pos ("(cast {to = Int} " ++ tN ++ ")") mask, "  then do"]
-         <+> emitTapeHdt1SeqIO g kf (ind + 4) (S step) posV colV rest endS
-         <+> ln (ind + 2) "else pure (-1)"
-       SymControl cop => case cop of
-         Layout lop =>
-           if g.usesLayout then
-             lns ind [cN ++ " <- evalLayoutOp tags startLC " ++ posV ++ " " ++ colV ++ " " ++ show (cast {to = Int} (layoutOpCode lop)), "if " ++ cN ++ " == (-2)", "  then pure (-1)", "  else do"]
-             <+> emitTapeHdt1SeqIO g kf (ind + 4) (S step) posV cN rest endS
-           else emitTapeHdt1SeqIO g kf ind step posV colV rest endS
-         Commit       => emitTapeHdt1SeqIO g kf ind step posV colV rest endS
-         WithFlag _ _ => emitTapeHdt1SeqIO g kf ind step posV colV rest endS
-         Label _      => emitTapeHdt1SeqIO g kf ind step posV colV rest endS
-         Hide         => emitTapeHdt1SeqIO g kf ind step posV colV rest endS
-         EmitSide _   => emitTapeHdt1SeqIO g kf ind step posV colV rest endS
-
 emitTapeCustomSeqIO : {nTok : Nat} -> (g : FlatGrammar nTok) -> CustomActionSpec ->
                       Maybe Int -> Nat -> Nat -> String -> String ->
                       SnocList String -> List (FlatSym nTok g.nStates) -> TapeEnd -> CodeBuf
@@ -3248,7 +2784,6 @@ emitTapeCustomSeqIO g spec _ ind _ posV colV args [] endS = case endS of
   TEndReturn             => ln ind "pure Nothing"
   TEndLoopCall _         => ln ind "pure Nothing"
   TEndLedCall _ _        => ln ind "pure Nothing"
-  TEndHdt1Reduce _ _ _ _ => ln ind "pure Nothing"
 emitTapeCustomSeqIO g spec kf ind step posV colV args (sym :: rest) endS =
   let pN = "p" ++ show step
       tN = "tg" ++ show step
@@ -3421,80 +2956,6 @@ emitTapeRecState tgt g an stFin =
                          (wrapDo 0 (emitTapeRecSeq tgt g kf bInd 0 "pos" "indentCol" br.rhs TEndReturn))
               in hdr <+> tapeTagRead tgt 4 "pos" <+> emitKeyDispatch isIO 4 tagE rTy (retExpr tgt "(-1)") (map mkArm paired)
 
-emitTapeHdt1StateIO : {nTok : Nat} -> (g : FlatGrammar nTok) ->
-                      AnalysisResult nTok g.nStates -> Fin g.nStates -> CodeBuf
-emitTapeHdt1StateIO g an stFin =
-  let stRec  = index stFin g.states
-      stIdx  = finToInt stFin
-      fnName = "parseS_" ++ show stIdx
-      layTy  = tapeLayTy TargetBufferIO g.usesLayout
-      layATy = if g.usesLayout then "Int -> " else ""
-      layP   = if g.usesLayout then " startLC" else ""
-      layC   = if g.usesLayout then " indentCol" else ""
-      layU   = if g.usesLayout then " _" else ""
-      sig    = fnName ++ " : Depth -> Depth -> Depth -> Buffer -> Buffer -> Buffer -> Buffer -> " ++ layTy ++ "Buffer -> IORef Buffer -> Int -> " ++ layATy ++ "IO Int"
-      paired = zipBranches stRec.branches (index stFin an.branchPredict)
-  in if index stFin an.isPrattState then
-       let ledFn = "parsePrattLed_" ++ show stIdx
-           nuds  = mapMaybe (\(br, pm) => case bakeSplitLeadingSelf g.states stRec.origRule br.rhs of { Nothing => Just (br, pm); Just _ => Nothing }) paired
-           leds  = mapMaybe (\(br, _)  => case bakeSplitLeadingSelf g.states stRec.origRule br.rhs of { Just (lSt, suf) => Just (br, lSt, suf, bakeLedFirst an.nullableState an.firstState suf); Nothing => Nothing }) paired
-           mkNud : (FlatBranch nTok g.nStates, BitMask nTok) -> DispatchArm
-           mkNud (br, pm) =
-             let ks = branchDispatchKeys 255 br pm
-                 kf = singleKey ks
-                 (core, _) = splitTrailSyms br.rhs
-                 endS = TEndHdt1Reduce br.origRule br.origBranch "pos"
-                          (Just (ledFn ++ " dF nh nl dF dF tags aux byteOff byteLen" ++ layP ++ " ctx evRef", "pos", cast br.origBranch))
-             in MkDispatchArm ks ("nud_" ++ show stIdx ++ "_" ++ show br.branchIdx)
-                  (ln 0 "do" <+> emitTapeHdt1SeqIO g kf 2 0 "pos" "indentCol" core endS)
-           mkLed : (FlatBranch nTok g.nStates, StateId g.nStates, List (FlatSym nTok g.nStates), BitMask nTok) -> DispatchArm
-           mkLed (br, lSt, suf, lm) =
-             let ks = map finToInt (toFins lm)
-                 kf = singleKey ks
-                 (core, _) = splitTrailSyms suf
-                 endS = TEndHdt1Reduce br.origRule br.origBranch "startP"
-                          (Just (ledFn ++ " dF nh nl lh ll tags aux byteOff byteLen" ++ layP ++ " ctx evRef", "startP", cast br.origBranch))
-                 runBlk : Nat -> CodeBuf
-                 runBlk i0 = ln i0 "do" <+> emitTapeHdt1SeqIO g kf (i0 + 2) 0 "pos" "indentCol" core endS
-                 body = case prattAdmitCond g stRec lSt "lastBr" of
-                          Nothing   => runBlk 0
-                          Just cond => lns 0 ["if " ++ cond, "  then"] <+> runBlk 4 <+> ln 2 "else pure pos"
-             in MkDispatchArm ks ("led_" ++ show stIdx ++ "_" ++ show br.branchIdx) body
-           ledSig = ledFn ++ " : Depth -> Depth -> Depth -> Depth -> Depth -> Buffer -> Buffer -> Buffer -> Buffer -> " ++ layTy ++ "Buffer -> IORef Buffer -> Int -> " ++ layATy ++ "Int -> Int -> IO Int"
-       in joinBlocks
-            [ lns 2
-                [ sig
-                , fnName ++ " _ DZ _ _ _ _ _" ++ layU ++ " _ _ _" ++ layU ++ " = pure (-1)"
-                , fnName ++ " dF (DS nh) DZ tags aux byteOff byteLen" ++ layP ++ " ctx evRef pos" ++ layC ++ " = " ++ fnName ++ " dF nh dF tags aux byteOff byteLen" ++ layP ++ " ctx evRef pos" ++ layC
-                , fnName ++ " dF nh (DS nl) tags aux byteOff byteLen" ++ layP ++ " ctx evRef pos" ++ layC ++ " = do"
-                , "  tag <- getBits8 tags pos"
-                ] <+> emitKeyDispatch True 4 "tag" "IO Int" "pure (-1)" (map mkNud nuds)
-            , lns 2
-                [ ledSig
-                , ledFn ++ " _ _ _ DZ _ _ _ _ _" ++ layU ++ " _ _ pos" ++ layU ++ " _ _ = pure pos"
-                , ledFn ++ " dF nh nl (DS lh) DZ tags aux byteOff byteLen" ++ layP ++ " ctx evRef pos" ++ layC ++ " startP lastBr = " ++ ledFn ++ " dF nh nl lh dF tags aux byteOff byteLen" ++ layP ++ " ctx evRef pos" ++ layC ++ " startP lastBr"
-                , ledFn ++ " dF nh nl lh (DS ll) tags aux byteOff byteLen" ++ layP ++ " ctx evRef pos" ++ layC ++ " startP lastBr = do"
-                , "  tag <- getBits8 tags pos"
-                ] <+> emitKeyDispatch True 4 "tag" "IO Int" "pure pos" (map mkLed leds)
-            ]
-     else
-       let hdr = lns 2
-             [ sig
-             , fnName ++ " _ DZ _ _ _ _ _" ++ layU ++ " _ _ _" ++ layU ++ " = pure (-1)"
-             , fnName ++ " dF (DS nh) DZ tags aux byteOff byteLen" ++ layP ++ " ctx evRef pos" ++ layC ++ " = " ++ fnName ++ " dF nh dF tags aux byteOff byteLen" ++ layP ++ " ctx evRef pos" ++ layC
-             , fnName ++ " dF nh (DS nl) tags aux byteOff byteLen" ++ layP ++ " ctx evRef pos" ++ layC ++ " = do"
-             ]
-       in case paired of
-            [(br, _)] => hdr <+> emitTapeHdt1SeqIO g Nothing 4 0 "pos" "indentCol" br.rhs (TEndHdt1Reduce br.origRule br.origBranch "pos" Nothing)
-            _ =>
-              let mkArm : (FlatBranch nTok g.nStates, BitMask nTok) -> DispatchArm
-                  mkArm (br, pm) =
-                    let ks = branchDispatchKeys 255 br pm
-                        kf = singleKey ks
-                    in MkDispatchArm ks ("br_" ++ show stIdx ++ "_" ++ show br.branchIdx)
-                         (ln 0 "do" <+> emitTapeHdt1SeqIO g kf 2 0 "pos" "indentCol" br.rhs (TEndHdt1Reduce br.origRule br.origBranch "pos" Nothing))
-              in hdr <+> tapeTagRead TargetBufferIO 4 "pos" <+> emitKeyDispatch True 4 "tag" "IO Int" "pure (-1)" (map mkArm paired)
-
 emitTapeCustomStateIO : {nTok : Nat} -> CustomActionSpec -> (g : FlatGrammar nTok) ->
                         AnalysisResult nTok g.nStates -> Fin g.nStates -> CodeBuf
 emitTapeCustomStateIO spec g an stFin =
@@ -3577,7 +3038,6 @@ emitTapeParserState tgt action g an stFin =
   case tgt of
     TargetBufferIO => case action of
       ActionRecognize   => emitTapeRecState tgt g an stFin
-      ActionHdt1        => emitTapeHdt1StateIO g an stFin
       ActionCustom spec => emitTapeCustomStateIO spec g an stFin
     TargetPureString => emitTapeRecState tgt g an stFin
     TargetWasmPacked => emitTapeRecState tgt g an stFin
@@ -3589,28 +3049,6 @@ emitTapeEntrypoints tgt action g =
       layInit = if g.usesLayout then " (-1)" else ""
   in case tgt of
        TargetBufferIO => case action of
-         ActionHdt1 => lns 0
-           [ "parseTapeHdt1IO : Buffer -> Buffer -> Buffer -> Buffer -> Buffer -> Int -> Buffer -> Int -> IO (Maybe (Buffer, Int))"
-           , "parseTapeHdt1IO tags aux byteOff byteLen startLC tokCount srcBuf srcLen = do"
-           , "  let d = makeDepth64 1"
-           , "  let initCap = max 256 (tokCount + tokCount + 64)"
-           , "  Just ctx <- newBuffer 64 | Nothing => pure Nothing"
-           , "  Just evBuf0 <- newBuffer (prim__shl_Int initCap 4) | Nothing => pure Nothing"
-           , "  setInt64 ctx 16 0"
-           , "  setInt64 ctx 24 (cast initCap)"
-           , "  evRef <- newIORef evBuf0"
-           , "  endPos <- " ++ entryFn ++ " d d d tags aux byteOff byteLen" ++ layPass ++ " ctx evRef 0" ++ layInit
-           , "  if endPos >= 0"
-           , "    then do"
-           , "      endTag <- getBits8 tags endPos"
-           , "      if endTag == 255 then finalizeHdt1 ctx evRef srcBuf srcLen else pure Nothing"
-           , "    else pure Nothing"
-           , ""
-           , "export"
-           , "parseTapeHdt1 : HasIO io => Buffer -> Buffer -> Buffer -> Buffer -> Buffer -> Int -> Buffer -> Int -> io (Maybe (Buffer, Int))"
-           , "parseTapeHdt1 tags aux byteOff byteLen startLC tokCount srcBuf srcLen ="
-           , "  liftIO (parseTapeHdt1IO tags aux byteOff byteLen startLC tokCount srcBuf srcLen)"
-           ]
          ActionCustom spec =>
            let rT = trim spec.resultTy
                outTy = if rT == "" then "()" else rT
@@ -3673,13 +3111,10 @@ emitTapeEntrypoints tgt action g =
          ]
 
 tapeTargetImports : BakeTarget -> BakeAction -> List String
-tapeTargetImports TargetBufferIO ActionHdt1       = ["Data.Bits", "Data.Buffer", "Data.IORef"]
 tapeTargetImports TargetBufferIO ActionRecognize  = ["Data.Bits", "Data.Buffer"]
 tapeTargetImports TargetBufferIO (ActionCustom s) = ["Data.Bits", "Data.Buffer"] ++ s.imports
-tapeTargetImports TargetPureString ActionHdt1       = ["Data.Bits", "Data.String"]
 tapeTargetImports TargetPureString ActionRecognize  = ["Data.Bits", "Data.String"]
 tapeTargetImports TargetPureString (ActionCustom _) = ["Data.Bits", "Data.String"]
-tapeTargetImports TargetWasmPacked ActionHdt1       = ["Data.Bits", "Linear.Packed"]
 tapeTargetImports TargetWasmPacked ActionRecognize  = ["Data.Bits", "Linear.Packed"]
 tapeTargetImports TargetWasmPacked (ActionCustom _) = ["Data.Bits", "Linear.Packed"]
 
@@ -3707,7 +3142,6 @@ bakeTier0BTapeImpl {nTok} opts g an =
       larkBlk = case opts.emitLarkConst of { Nothing => emptyCode; Just _ => emitLarkConstants opts.emitLarkConst }
       actBlk  = case act of
         ActionRecognize   => emptyCode
-        ActionHdt1        => emitHdt1Preamble tgt opts.emitLarkConst
         ActionCustom spec => emitCustomHelpers tgt spec
       parserBlk = ln 0 "mutual" <+> joinBlocks (map (emitTapeParserState tgt act g an) (allFinsList g.nStates))
   in renderCode (joinBlocks

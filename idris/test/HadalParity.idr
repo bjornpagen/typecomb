@@ -1,25 +1,6 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
-||| End-to-End Hadal `"HDT1"` + Certified Lark + 3-Engine Parity Test Suite.
-|||
-||| Verifies:
-|||   1. FIPS 180-4 SHA-256 standard vectors (`""`, `"abc"`).
-|||   2. Expr `PrecDag` (`+` left, `*` left, `*` tighter `+`):
-|||      - Tier 0 `Engine.Det.parseDetHdt1`
-|||      - Tier 1 `Engine.Gll.runGllBatch` -> `Engine.Sppf.encodeSppfHdt1`
-|||      - Pure Streaming `Engine.Gll.initStream`/`feedStream` -> `encodeSppfHdt1`
-|||      ALL THREE produce BYTE-FOR-BYTE IDENTICAL `"HDT1"` binary tapes,
-|||      verified by `Hadal.Tape.verifyTape (larkGrammarHash hadalCert)`, and
-|||      zero-parse `Hadal.Tape.foldTape` evaluates:
-|||        `"1 + 2 * 3" == 7`, `"(1 + 2) * 3" == 9`,
-|||        `"1 + 2 + 3 * 4 + 5" == 20`, `"10 * 2 + 3 * 4" == 32`.
-|||   3. JSON `Tier0A_Fused` grammar: byte-for-byte `"HDT1"` parity across
-|||      `Det`, `GllBatch`, and `GllStream` + `verifyTape` + `extractText`.
-|||   4. Fail-closed `Hadal.Tape` corruption tests (truncated header, bad magic,
-|||      1-bit flipped SHA-256, length mismatch, out-of-bounds span, ambiguous fold).
-|||   5. Ambiguous CFG (`S = S S | a`) fails closed in `encodeSppfHdt1`.
-|||   6. Certified `Lark.Emit` lexical-merge separation (`ws_req` vs fail-closed
-|||      `LexicalMergeConflict`) and multi-byte UTF-8 (`αβγ`) span extraction.
+||| Native parser event, Wasm fixture and byte grammar parity.
 module Main
 
 import Data.Bits
@@ -31,6 +12,7 @@ import Data.Nat
 import Data.String
 import Data.Vect
 import System
+import System.File
 import Typecomb.Compile.Analyze
 import Typecomb.Compile.Ir
 import Typecomb.Core.BitMask
@@ -42,7 +24,9 @@ import Typecomb.Core.Syn
 import Typecomb.Engine.Det
 import Typecomb.Engine.Gll
 import Typecomb.Engine.Sppf
-import Typecomb.Hadal.Tape
+import Typecomb.Core.Digest
+import Typecomb.Compile.ByteGrammar
+import Typecomb.Engine.Event
 import Typecomb.Lark.Emit
 import Typecomb.Lex.Dfa
 import Typecomb.Lex.Rx
@@ -51,7 +35,7 @@ import Typecomb.Lex.Scan
 %default total
 
 ------------------------------------------------------------------------------
--- Assertion & Byte-for-Byte Buffer Equality Helpers
+-- Shared test helpers
 ------------------------------------------------------------------------------
 
 assertTrue : String -> Bool -> IO Bool
@@ -63,19 +47,6 @@ assertTrue label False = do
 allOk : List Bool -> Bool
 allOk []        = True
 allOk (x :: xs) = x && allOk xs
-
-buffersEqual : Buffer -> Int -> Buffer -> Int -> IO Bool
-buffersEqual b1 n1 b2 n2 =
-  if n1 /= n2 then pure False
-  else do
-    res <- forIntRange 0 n1 True $ \i, eq =>
-      case eq of
-        False => pure (Left False)
-        True  => do
-          x <- getBits8 b1 i
-          y <- getBits8 b2 i
-          if x == y then pure (Right True) else pure (Left False)
-    pure (case res of Left b => b; Right b => b)
 
 feedTapeToStream : {nTok : Nat} -> ParseState nTok -> TokenTape -> IO (ParseState nTok)
 feedTapeToStream {nTok} st0 tape = do
@@ -115,7 +86,7 @@ exprRx (FS (FS (FS (FS (FS FZ))))) =
   let wsByte = altAll [byte 32, byte 9, byte 10, byte 13]
   in mkSeq wsByte (mkStar wsByte)
 
-exprLexSpec : LexSpec (Fin 6) exprRole
+exprLexSpec : LexSpec (Fin 6) Main.exprRole
 exprLexSpec = lexSpec (allFinsVect 6) exprRx
 
 mkExprCore : Either String (CoreGrammar 6)
@@ -138,15 +109,14 @@ mkExprCore =
             ]
       in Right (mkCoreGrammar 1 (MkRuleId FZ) [CorePrec 2 cDag brs] exprRole)
 
-evalExprTape : ValidTape -> IO (Either String Int64)
-evalExprTape vt = do
-  res <- foldTape vt (the (List Int64) []) $ \stk, ev =>
+evalExpr : DetTables 6 -> TokenTape -> IO (Either String Int64)
+evalExpr tbl tape = do
+  res <- foldDet tbl tape (the (List Int64) []) $ \stk, ev =>
     case ev of
       TapeTok tid _ sb eb =>
         if tid == 0
           then do
-            Right s <- extractSpanText vt sb eb
-              | Left e => pure (Left (show e))
+            s <- sliceUtf8 tape.src (cast sb) (cast eb)
             pure (Right (strParseInt64 s 0 (strLength s) :: stk))
           else pure (Right (0 :: stk))
       TapeReduce _ br _ _ =>
@@ -168,44 +138,34 @@ evalExprTape vt = do
             _                     => pure (Left "stack underflow on PAREN")
         else pure (Left ("unexpected branch " ++ show br))
   case res of
-    Left (Left te)   => pure (Left (show te))
+    Left (Left _)    => pure (Left "deterministic parse failed")
     Left (Right msg) => pure (Left msg)
     Right [ans]      => pure (Right ans)
     Right stk        => pure (Left ("unexpected final stack length " ++ show (length stk)))
 
-checkExprCase : FastDfaBuf 6 -> DetTables 6 -> GllTable 6 -> Sha256Digest ->
+checkExprCase : FastDfaBuf 6 -> DetTables 6 -> GllTable 6 ->
                 String -> Int64 -> IO Bool
-checkExprCase fastDfa detTbl gllTbl sha input expectedVal = do
+checkExprCase fastDfa detTbl gllTbl input expectedVal = do
   Right tape <- lexStringToTape fastDfa input
     | Left err => assertTrue ("Expr lex " ++ input ++ ": " ++ show err) False
-  -- 1. Tier 0 Det -> HDT1
-  Right (detBuf, detLen) <- parseDetHdt1 detTbl sha tape
+  Right det <- parseDetEvents detTbl tape
     | Left err => assertTrue ("Expr Det " ++ input ++ ": " ++ renderParseError (\t => exprTokName (finOf t)) err) False
-  -- 2. Tier 1 GLL Batch -> HDT1
   Right gllForest <- runGllBatchWithTable gllTbl tape
     | Left err => assertTrue ("Expr GllBatch " ++ input ++ ": " ++ renderParseError (\t => exprTokName (finOf t)) err) False
-  Right (gllBuf, gllLen) <- encodeSppfHdt1 sha gllForest
-    | Left _ => assertTrue ("Expr GllBatch ambiguous " ++ input) False
-  -- 3. Pure Streaming GLL -> HDT1
+  Unambiguous batch <- extractEvents gllForest
+    | Ambiguous _ => assertTrue ("Expr GllBatch ambiguous " ++ input) False
   stDone <- feedTapeToStream (initStreamWithTable gllTbl) tape
   Right strForest <- finishStreamWithSource stDone tape.src
     | Left err => assertTrue ("Expr GllStream " ++ input ++ ": " ++ renderParseError (\t => exprTokName (finOf t)) err) False
-  Right (strBuf, strLen) <- encodeSppfHdt1 sha strForest
-    | Left _ => assertTrue ("Expr GllStream ambiguous " ++ input) False
+  Unambiguous stream <- extractEvents strForest
+    | Ambiguous _ => assertTrue ("Expr GllStream ambiguous " ++ input) False
 
-  eq1 <- buffersEqual detBuf detLen gllBuf gllLen
-  eq2 <- buffersEqual detBuf detLen strBuf strLen
-  o1 <- assertTrue ("Expr HDT1 Det==GllBatch: " ++ input) eq1
-  o2 <- assertTrue ("Expr HDT1 Det==GllStream: " ++ input) eq2
-  -- 4. Verify HDT1 with cryptographic SHA-256 + zero-parse foldTape evaluation
-  Right vt <- verifyTape sha detBuf detLen
-    | Left err => assertTrue ("Expr verifyTape " ++ input ++ ": " ++ show err) False
-  txt <- extractText vt
-  o3 <- assertTrue ("Expr extractText: " ++ input) (txt == input)
-  Right gotVal <- evalExprTape vt
-    | Left msg => assertTrue ("Expr foldTape " ++ input ++ ": " ++ msg) False
+  o1 <- assertTrue ("Expr Det==GllBatch " ++ input) (det == batch)
+  o2 <- assertTrue ("Expr Det==GllStream " ++ input) (det == stream)
+  Right gotVal <- evalExpr detTbl tape
+    | Left msg => assertTrue ("Expr foldDet " ++ input ++ ": " ++ msg) False
   o4 <- assertTrue ("Expr value " ++ input ++ " == " ++ show expectedVal) (gotVal == expectedVal)
-  pure (allOk [o1, o2, o3, o4])
+  pure (allOk [o1, o2, o4])
 
 ------------------------------------------------------------------------------
 -- 2. JSON LL(1) Grammar (12 Tokens, 6 Rules -> Tier0A_Fused)
@@ -281,26 +241,23 @@ checkJsonParity = do
   o0 <- assertTrue "JSON Tier0A_Fused deterministic" (verifiedTier vg == Tier0A_Fused && verifiedIsDet vg)
   o0a <- assertTrue "JSON checkAmbiguity -> AmbiguityProvenDet"
            (checkAmbiguity vg 16 200 == AmbiguityProvenDet)
-  let larkOpts = MkLarkOptions HadalLark False Nothing jsonTokName (\r => "jrule_" ++ show r) GluingStrict Nothing
+  let larkOpts = MkLarkOptions False Nothing jsonTokName (\r => "jrule_" ++ show r) GluingStrict Nothing
   Right cert <- pure (emitLarkFin larkOpts vg dfa jsonRx)
     | Left _ => assertTrue "JSON emitLarkFin" False
   let jStats = larkStats cert
   o0b <- assertTrue "JSON larkStats exact bytes/rules/terminals"
            (jStats.bytes == length (encodeStringUtf8 (larkGrammarText cert)) &&
-            jStats.rules == length (larkTapeMap cert).ruleIdOfName &&
-            jStats.terminals == length (larkTapeMap cert).tokIdOfName &&
             jStats.bytes > 0 && jStats.rules > 0 && jStats.terminals > 0)
-  let jTooSmallOpts = MkLarkOptions HadalLark False Nothing jsonTokName (\r => "jrule_" ++ show r) GluingStrict (Just 10)
+  let jTooSmallOpts = MkLarkOptions False Nothing jsonTokName (\r => "jrule_" ++ show r) GluingStrict (Just 10)
   let jTooSmall = emitLarkFin jTooSmallOpts vg dfa jsonRx
   o0c <- assertTrue "JSON maxBytes=10 fails closed with GrammarTooLarge"
            (case jTooSmall of
               Left [GrammarTooLarge actual 10] => actual == jStats.bytes && actual > 10
               _ => False)
-  let jExactLimitOpts = MkLarkOptions HadalLark False Nothing jsonTokName (\r => "jrule_" ++ show r) GluingStrict (Just jStats.bytes)
+  let jExactLimitOpts = MkLarkOptions False Nothing jsonTokName (\r => "jrule_" ++ show r) GluingStrict (Just jStats.bytes)
   let jExactLimit = emitLarkFin jExactLimitOpts vg dfa jsonRx
   o0d <- assertTrue "JSON maxBytes==actual succeeds"
            (case jExactLimit of Right _ => True; Left _ => False)
-  let sha = larkGrammarHash cert
   Just fastDfa <- buildFastDfa dfa
     | Nothing => assertTrue "JSON buildFastDfa" False
   Right detTbl <- buildDetTables vg
@@ -309,90 +266,32 @@ checkJsonParity = do
   let sample = "{\"a\":[1,-42,true,false,null,\"hi\"],\"b\":{}}"
   Right tape <- lexStringToTape fastDfa sample
     | Left err => assertTrue ("JSON lex: " ++ show err) False
-  Right (detBuf, detLen) <- parseDetHdt1 detTbl sha tape
+  Right det <- parseDetEvents detTbl tape
     | Left err => assertTrue ("JSON Det: " ++ renderParseError (\t => jsonTokName (finOf t)) err) False
   Right gllF <- runGllBatchWithTable gllTbl tape
     | Left err => assertTrue ("JSON GllBatch: " ++ renderParseError (\t => jsonTokName (finOf t)) err) False
-  Right (gllBuf, gllLen) <- encodeSppfHdt1 sha gllF
-    | Left _ => assertTrue "JSON GllBatch unambiguous" False
+  Unambiguous batch <- extractEvents gllF
+    | Ambiguous _ => assertTrue "JSON GllBatch unambiguous" False
   stDone <- feedTapeToStream (initStreamWithTable gllTbl) tape
   Right strF <- finishStreamWithSource stDone tape.src
     | Left err => assertTrue ("JSON GllStream: " ++ renderParseError (\t => jsonTokName (finOf t)) err) False
-  Right (strBuf, strLen) <- encodeSppfHdt1 sha strF
-    | Left _ => assertTrue "JSON GllStream unambiguous" False
-  eq1 <- buffersEqual detBuf detLen gllBuf gllLen
-  eq2 <- buffersEqual detBuf detLen strBuf strLen
-  o1 <- assertTrue "JSON HDT1 Det==GllBatch" eq1
-  o2 <- assertTrue "JSON HDT1 Det==GllStream" eq2
-  Right vt <- verifyTape sha detBuf detLen
-    | Left err => assertTrue ("JSON verifyTape: " ++ show err) False
-  txt <- extractText vt
-  o3 <- assertTrue "JSON extractText matches" (txt == sample)
-  Right evs <- decodeEvents vt
-    | Left err => assertTrue ("JSON decodeEvents: " ++ show err) False
-  o4 <- assertTrue "JSON non-empty event stream" (length evs > 20)
+  Unambiguous stream <- extractEvents strF
+    | Ambiguous _ => assertTrue "JSON GllStream unambiguous" False
+
+  o1 <- assertTrue "JSON Det==GllBatch" (det == batch)
+  o2 <- assertTrue "JSON Det==GllStream" (det == stream)
+  Right words <- pure (emitByteGrammar vg dfa)
+    | Left msg => assertTrue msg False
+  o3 <- assertTrue "JSON TCB1" (take 4 words == [84,67,66,49])
+  o4 <- assertTrue "JSON non-empty event stream" (length det > 20)
   pure (allOk [o0, o0a, o0b, o0c, o0d, o1, o2, o3, o4])
 
 ------------------------------------------------------------------------------
--- 3. Fail-Closed Hadal.Tape Corruption & Ambiguity & Lexical-Merge Tests
+-- 3. Ambiguity and lexical conflicts
 ------------------------------------------------------------------------------
 
-checkFailClosedAndLark : Sha256Digest -> Buffer -> Int -> IO Bool
-checkFailClosedAndLark goodSha goodBuf goodLen = do
-  -- Truncated header (< 48 bytes)
-  r1 <- verifyTape goodSha goodBuf 20
-  o1 <- assertTrue "verifyTape rejects truncated header"
-          (case r1 of Left (ErrTruncatedHeader _) => True; _ => False)
-
-  -- Bad magic
-  Just badMagicBuf <- newBuffer goodLen | Nothing => assertTrue "alloc badMagicBuf" False
-  copyBufBytes goodBuf 0 goodLen badMagicBuf 0
-  setBits8 badMagicBuf 0 0x00
-  r2 <- verifyTape goodSha badMagicBuf goodLen
-  o2 <- assertTrue "verifyTape rejects bad magic"
-          (case r2 of Left (ErrBadMagic _) => True; _ => False)
-
-  -- 1-bit flipped SHA-256
-  Just badHashBuf <- newBuffer goodLen | Nothing => assertTrue "alloc badHashBuf" False
-  copyBufBytes goodBuf 0 goodLen badHashBuf 0
-  b10 <- getBits8 badHashBuf 10
-  setBits8 badHashBuf 10 (prim__xor_Bits8 b10 1)
-  r3 <- verifyTape goodSha badHashBuf goodLen
-  o3 <- assertTrue "verifyTape rejects 1-bit flipped SHA-256"
-          (case r3 of Left (ErrHashMismatch _ _) => True; _ => False)
-
-  -- Length mismatch
-  r4 <- verifyTape goodSha goodBuf (goodLen - 1)
-  o4 <- assertTrue "verifyTape rejects length mismatch"
-          (case r4 of Left (ErrLengthMismatch _ _) => True; _ => False)
-
-  -- Out-of-bounds event span + ambiguous fold rejection
-  let badEvs = [TapeTok 0 0 5 2]
-  Right (badSpanBuf, badSpanLen) <- encodeTapeText hdt1FlagUnambiguous goodSha badEvs "abcdef"
-    | Left _ => assertTrue "encode badSpanBuf" False
-  r5 <- verifyTape goodSha badSpanBuf badSpanLen
-  o5 <- assertTrue "verifyTape rejects reversed event span"
-          (case r5 of Left (ErrInvalidEventSpan _ _ _ _) => True; _ => False)
-
-  -- Ambiguous tape (`flags = 0`) fails closed on `foldTape`
-  Right (ambBuf, ambLen) <- encodeTapeText 0 goodSha [TapeTok 0 0 0 3] "abc"
-    | Left _ => assertTrue "encode ambBuf" False
-  Right ambVt <- verifyTape goodSha ambBuf ambLen
-    | Left _ => assertTrue "verifyTape accepts structurally valid ambiguous tape" False
-  r6 <- foldTapeEvents ambVt (the Nat 0) (\n, _ => S n)
-  o6 <- assertTrue "foldTapeEvents refuses ambiguous tape"
-          (case r6 of Left ErrAmbiguousTape => True; _ => False)
-
-  -- Multi-byte UTF-8 ("αβγ" = 6 UTF-8 bytes) span extraction
-  Right (utfBuf, utfLen) <- encodeTapeText hdt1FlagUnambiguous goodSha [TapeTok 0 0 0 6, TapeTok 0 0 2 4] "αβγ"
-    | Left _ => assertTrue "encode utfBuf" False
-  Right utfVt <- verifyTape goodSha utfBuf utfLen
-    | Left _ => assertTrue "verify utfVt" False
-  Right midChar <- extractSpanText utfVt 2 4
-    | Left _ => assertTrue "extractSpanText UTF-8" False
-  o7 <- assertTrue "UTF-8 byte span 2..4 == β" (midChar == "β")
-
-  -- Ambiguous CFG (`S = S S | a`) fails closed on `"a a a"` in `encodeSppfHdt1`
+checkFailClosedAndLark : IO Bool
+checkFailClosedAndLark = do
   let ambRole : Fin 2 -> TokRole = \i => case i of FZ => Parse; FS FZ => Skip
   let ambRx : Fin 2 -> Rx = \i => case i of FZ => lit "a"; FS FZ => mkSeq (byte 32) (mkStar (byte 32))
   Right ambDfa <- pure (compileLexer {tok = Fin 2} {rule = Nat} {role = ambRole} (lexSpec [FZ, FS FZ] ambRx))
@@ -409,9 +308,9 @@ checkFailClosedAndLark goodSha goodBuf goodLen = do
     | Left _ => assertTrue "Ambig lex a a a" False
   Right ambForest <- runGllBatch ambVg ambTape
     | Left _ => assertTrue "Ambig GLL batch" False
-  ambEnc <- encodeSppfHdt1 zeroSha256 ambForest
-  o8 <- assertTrue "Ambiguous S=SS|a rejected in encodeSppfHdt1"
-          (case ambEnc of Left _ => True; Right _ => False)
+  ambEnc <- extractEvents ambForest
+  o8 <- assertTrue "Ambiguous S=SS|a rejected"
+          (case ambEnc of Ambiguous _ => True; Unambiguous _ => False)
 
   -- Static pure `checkAmbiguity` on ambiguous `S = S S | a` must find `[a, a, a]` (count=2)
   let ambRep = checkAmbiguity ambVg 16 500
@@ -461,7 +360,7 @@ checkFailClosedAndLark goodSha goodBuf goodLen = do
            (not (verifiedIsDet prefVg) && checkAmbiguity prefVg 8 100 == AmbiguityUnproven 8 100)
 
   -- Lexical merge conflict without skip separator must fail closed in `GluingStrict`
-  -- and succeed honestly (`lexEquiv=False`, `tapeBijection=False`, `certifiedExact=False`) in `GluingAllowUnsafe`
+  -- and succeed honestly (`lexEquiv=False`, `certifiedExact=False`) in `GluingAllowUnsafe`
   let idRx : Fin 1 -> Rx = \_ => mkSeq (byteRange 97 122) (mkStar (byteRange 97 122))
   Right idDfa <- pure (compileLexer {tok = Fin 1} {rule = Nat} {role = \_ => Parse} (lexSpec [FZ] idRx))
     | Left _ => assertTrue "ID merge dfa" False
@@ -471,17 +370,17 @@ checkFailClosedAndLark goodSha goodBuf goodLen = do
           (\_ => Parse)
   Right idVg <- pure (compileCoreGrammar idCore idDfa.coAccept)
     | Left _ => assertTrue "ID merge grammar" False
-  let idLark = emitLarkFin (defaultLarkOptions HadalLark) idVg idDfa idRx
+  let idLark = emitLarkFin defaultLarkOptions idVg idDfa idRx
   o9 <- assertTrue "Adjacent ID without skip fails closed with LexicalMergeConflict in GluingStrict"
           (case idLark of Left (LexicalMergeConflict _ _ :: _) => True; _ => False)
-  let idUnsafeOpts = MkLarkOptions OpenAiLark True Nothing (\_ => "ID") (\_ => "pair") GluingAllowUnsafe Nothing
+  let idUnsafeOpts = MkLarkOptions True Nothing (\_ => "ID") (\_ => "pair") GluingAllowUnsafe Nothing
   let idUnsafeRes = emitLarkFin idUnsafeOpts idVg idDfa idRx
   o10 <- assertTrue "Adjacent ID succeeds in GluingAllowUnsafe with honest uncertified guarantees"
            (case idUnsafeRes of
               Right c =>
                 let g = larkGuarantees c
                     st = larkStats c
-                in not g.lexEquiv && g.syntaxEquiv && not g.tapeBijection && not (certifiedExact g) &&
+                in not g.lexEquiv && g.syntaxEquiv && not (certifiedExact g) &&
                    st.bytes == length (encodeStringUtf8 (larkGrammarText c)) &&
                    st.rules == 2 && st.terminals == 1
               Left _ => False)
@@ -501,8 +400,8 @@ checkFailClosedAndLark goodSha goodBuf goodLen = do
   Right idWsVg <- pure (compileCoreGrammar idWsCore idWsDfa.coAccept)
     | Left _ => assertTrue "ID+WS grammar" False
   let idWsName : Fin 2 -> String = \i => case i of FZ => "ID"; FS FZ => "WS"
-  let strictOpts : LarkOptions 2 = MkLarkOptions OpenAiLark True Nothing idWsName (\_ => "pair") GluingStrict Nothing
-  let unsafeOpts : LarkOptions 2 = MkLarkOptions OpenAiLark True Nothing idWsName (\_ => "pair") GluingAllowUnsafe Nothing
+  let strictOpts : LarkOptions 2 = MkLarkOptions True Nothing idWsName (\_ => "pair") GluingStrict Nothing
+  let unsafeOpts : LarkOptions 2 = MkLarkOptions True Nothing idWsName (\_ => "pair") GluingAllowUnsafe Nothing
   Right strictCert <- pure (emitLarkFin strictOpts idWsVg idWsDfa idWsRx)
     | Left _ => assertTrue "ID+WS strict emit" False
   Right unsafeCert <- pure (emitLarkFin unsafeOpts idWsVg idWsDfa idWsRx)
@@ -510,18 +409,26 @@ checkFailClosedAndLark goodSha goodBuf goodLen = do
   let sg = larkGuarantees strictCert
   let ug = larkGuarantees unsafeCert
   o11 <- assertTrue "ID+WS GluingStrict certifiedExact vs GluingAllowUnsafe compact %ignore"
-           (sg.lexEquiv && sg.syntaxEquiv && sg.tapeBijection && certifiedExact sg &&
-            not ug.lexEquiv && ug.syntaxEquiv && not ug.tapeBijection && not (certifiedExact ug) &&
+           (sg.lexEquiv && sg.syntaxEquiv && certifiedExact sg &&
+            not ug.lexEquiv && ug.syntaxEquiv && not (certifiedExact ug) &&
             (larkStats unsafeCert).bytes < (larkStats strictCert).bytes &&
             GluingStrict /= GluingAllowUnsafe &&
             fromFin {t = GluingStrategy} (toFin GluingStrict) == GluingStrict &&
             fromFin {t = GluingStrategy} (toFin GluingAllowUnsafe) == GluingAllowUnsafe)
 
-  pure (allOk [o1, o2, o3, o4, o5, o6, o7, o8, o8a, o8b, o8c, o8d, o9, o10, o11])
+  pure (allOk [o8, o8a, o8b, o8c, o8d, o9, o10, o11])
 
 ------------------------------------------------------------------------------
 -- Entry Point
 ------------------------------------------------------------------------------
+
+matchesBytes : SourceBuf -> Int -> List Bits8 -> IO Bool
+matchesBytes buf pos [] = pure (pos == sourceLen buf)
+matchesBytes buf pos (x :: xs) =
+  if pos >= sourceLen buf then pure False
+  else do
+    got <- byteAt buf pos
+    if got == x then matchesBytes buf (pos + 1) xs else pure False
 
 main : IO ()
 main = do
@@ -542,40 +449,36 @@ main = do
           (verifiedTier exprVg == Tier0B_Direct && verifiedIsDet exprVg &&
            checkAmbiguity exprVg 16 200 == AmbiguityProvenDet)
 
-  let oaOpts = MkLarkOptions OpenAiLark False Nothing exprTokName (\_ => "expr") GluingStrict Nothing
-  let hdOpts = MkLarkOptions HadalLark  False Nothing exprTokName (\_ => "expr") GluingStrict Nothing
+  let oaOpts = MkLarkOptions False Nothing exprTokName (\_ => "expr") GluingStrict Nothing
   Right oaCert <- pure (emitLarkFin oaOpts exprVg exprDfa exprRx)
     | Left _ => do putStrLn "FAIL: expr emitLarkFin OpenAI"; exitFailure
-  Right hdCert <- pure (emitLarkFin hdOpts exprVg exprDfa exprRx)
-    | Left _ => do putStrLn "FAIL: expr emitLarkFin Hadal"; exitFailure
-  let g = larkGuarantees hdCert
+  Right exprBytes <- pure (emitByteGrammar exprVg exprDfa)
+    | Left msg => do putStrLn msg; exitFailure
+  Right expected <- sourceFromFile "test/fixtures/expr.tcb1"
+    | Left err => do putStrLn (show err); exitFailure
+  True <- matchesBytes expected 0 exprBytes
+    | False => do putStrLn "TCB1 native and Wasm fixture mismatch"; exitFailure
+  putStrLn ("Expr TCB1 " ++ sha256ToHex (sha256Bytes exprBytes))
+  let g = larkGuarantees oaCert
   e1 <- assertTrue "Expr Lark guarantees"
-          (g.lexEquiv && g.syntaxEquiv && g.tapeBijection && certifiedExact g &&
-           larkGrammarHash oaCert == larkGrammarHash hdCert)
+          (g.lexEquiv && g.syntaxEquiv && certifiedExact g &&
+           larkGrammarHash oaCert == sha256String (larkGrammarText oaCert))
 
   Just fastExpr <- buildFastDfa exprDfa
     | Nothing => do putStrLn "FAIL: expr buildFastDfa"; exitFailure
   Right detExpr <- buildDetTables exprVg
     | Left _ => do putStrLn "FAIL: expr buildDetTables"; exitFailure
   let gllExpr = buildGllTable exprVg
-  let exprSha = larkGrammarHash hdCert
 
-  c1 <- checkExprCase fastExpr detExpr gllExpr exprSha "1 + 2 * 3" 7
-  c2 <- checkExprCase fastExpr detExpr gllExpr exprSha "(1 + 2) * 3" 9
-  c3 <- checkExprCase fastExpr detExpr gllExpr exprSha "1 + 2 + 3 * 4 + 5" 20
-  c4 <- checkExprCase fastExpr detExpr gllExpr exprSha "10 * 2 + 3 * 4" 32
-
-  -- Grab one good HDT1 buffer for corruption suite
-  Right goodTape <- lexStringToTape fastExpr "1 + 2 * 3"
-    | Left _ => do putStrLn "FAIL: goodTape lex"; exitFailure
-  Right (goodBuf, goodLen) <- parseDetHdt1 detExpr exprSha goodTape
-    | Left _ => do putStrLn "FAIL: goodTape det"; exitFailure
-
+  c1 <- checkExprCase fastExpr detExpr gllExpr "1 + 2 * 3" 7
+  c2 <- checkExprCase fastExpr detExpr gllExpr "(1 + 2) * 3" 9
+  c3 <- checkExprCase fastExpr detExpr gllExpr "1 + 2 + 3 * 4 + 5" 20
+  c4 <- checkExprCase fastExpr detExpr gllExpr "10 * 2 + 3 * 4" 32
   jOk <- checkJsonParity
-  fOk <- checkFailClosedAndLark exprSha goodBuf goodLen
+  fOk <- checkFailClosedAndLark
 
   if allOk [s0, s1, e0, e1, c1, c2, c3, c4, jOk, fOk]
-    then putStrLn "PASS: HadalParity verified (SHA-256, Expr/JSON Det==GllBatch==GllStream HDT1 parity, fail-closed tape checks, UTF-8, ambiguity, lexical-merge)"
+    then putStrLn "PASS: HadalParity verified (SHA-256, Expr/JSON Det==GllBatch==GllStream event parity, TCB1, ambiguity, lexical-merge)"
     else do
       putStrLn "FAIL: HadalParity checks failed"
       exitFailure

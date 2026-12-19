@@ -1,9 +1,8 @@
 -- SPDX-License-Identifier: 0BSD
 -- Copyright (c) 2026 Bjorn Pagen
 ||| Certified single-pass symbolic Lark grammar emitter for OpenAI (`openai-lark`)
-||| and Hadal (`hadal-lark`) constrained decoding.
 |||
-||| Certifies and witnesses three properties before minting an unforgeable
+||| Certifies and witnesses two properties before minting an unforgeable
 ||| `CertifiedLark nTok`:
 |||   1. Lexical equivalence: refuses shadowed parse tokens (`ShadowedConflict`),
 |||      emits exact `& ~(...)` priority subtractions in topological order, checks
@@ -15,9 +14,6 @@
 |||      zero dropped branches), with optional brace projection
 |||      `{ item (";" item)* }` for layout-sensitive grammars or fail-closed
 |||      `LayoutNotProjected`, and fail-closed `UnrepresentableSelect` for `Select`.
-|||   3. Hadal `HDT1` tape bijection: builds an aligned `LarkTapeMap` alongside
-|||      a pure total FIPS 180-4 SHA-256 digest (`Sha256Digest`) over the exact
-|||      UTF-8 bytes of the formatted Lark grammar.
 module Typecomb.Lark.Emit
 
 import Data.Bits
@@ -36,7 +32,7 @@ import Typecomb.Core.BitMask
 import Typecomb.Core.Error
 import Typecomb.Core.Finite
 import Typecomb.Core.Syn
-import Typecomb.Hadal.Tape
+import Typecomb.Core.Digest
 import Typecomb.Lark.RegexEmit
 import Typecomb.Lex.Dfa
 import Typecomb.Lex.Rx
@@ -44,59 +40,9 @@ import Typecomb.Lex.Rx
 %default total
 
 --------------------------------------------------------------------------------
--- Public Dialects, Options, TapeMap, Guarantees & Unforgeable Witness
+-- Public Options, Guarantees & Unforgeable Witness
 --------------------------------------------------------------------------------
 
-||| Supported constrained-decoding Lark target dialects (hard cutover: only
-||| upstream OpenAI `llguidance` Lark and `hadal` Lark).
-public export
-data LarkDialect
-  = OpenAiLark
-  | HadalLark
-
-public export
-dialectName : LarkDialect -> String
-dialectName OpenAiLark = "openai-lark"
-dialectName HadalLark  = "hadal-lark"
-
-public export
-Eq LarkDialect where
-  OpenAiLark == OpenAiLark = True
-  OpenAiLark == HadalLark  = False
-  HadalLark  == OpenAiLark = False
-  HadalLark  == HadalLark  = True
-
-public export
-Ord LarkDialect where
-  compare OpenAiLark OpenAiLark = EQ
-  compare OpenAiLark HadalLark  = LT
-  compare HadalLark  OpenAiLark = GT
-  compare HadalLark  HadalLark  = EQ
-
-public export
-DecEq LarkDialect where
-  decEq OpenAiLark OpenAiLark = Yes Refl
-  decEq HadalLark  HadalLark  = Yes Refl
-  decEq OpenAiLark HadalLark  = No (\case Refl impossible)
-  decEq HadalLark  OpenAiLark = No (\case Refl impossible)
-
-public export
-Show LarkDialect where
-  show = dialectName
-
-public export
-Finite LarkDialect where
-  card = 2
-  toFin OpenAiLark = FZ
-  toFin HadalLark  = FS FZ
-  fromFin FZ       = OpenAiLark
-  fromFin (FS FZ)  = HadalLark
-  toFrom FZ        = Refl
-  toFrom (FS FZ)   = Refl
-  fromTo OpenAiLark = Refl
-  fromTo HadalLark  = Refl
-
-||| Lexical gluing certification strategy for Lark emission.
 public export
 data GluingStrategy
   = GluingStrict
@@ -144,7 +90,6 @@ Finite GluingStrategy where
 public export
 record LarkOptions (nTok : Nat) where
   constructor MkLarkOptions
-  dialect               : LarkDialect
   compact               : Bool
   projectLayoutToBraces : Maybe (TokId nTok, TokId nTok, TokId nTok)
   tokenNames            : Fin nTok -> String
@@ -155,10 +100,9 @@ record LarkOptions (nTok : Nat) where
 ||| Default readable options with synthesized numeric names, strict layout
 ||| rejection, strict gluing certification, and no byte-size cap.
 public export
-defaultLarkOptions : {nTok : Nat} -> LarkDialect -> LarkOptions nTok
-defaultLarkOptions d =
+defaultLarkOptions : {nTok : Nat} -> LarkOptions nTok
+defaultLarkOptions =
   MkLarkOptions
-    d
     False
     Nothing
     (\i => "tok_" ++ show (finToNat i))
@@ -166,74 +110,12 @@ defaultLarkOptions d =
     GluingStrict
     Nothing
 
-||| Exact bijection table aligning emitted Lark rules, branches, and terminals
-||| with original grammar rule/branch indices and `TokId`s for Hadal `HDT1`
-||| derivation-tape evaluation.
-public export
-record LarkTapeMap where
-  constructor MkLarkTapeMap
-  ||| Emitted Lark rules in emission order (`index = larkRuleIdx`): `(larkRuleName, origRule)`.
-  ruleIdOfName : List (String, Nat)
-  ||| Branch bijection entries `(larkRuleIdx, larkBranchIdx, origRule, origBranch)`.
-  branchMap    : List (Nat, Nat, Nat, Nat)
-  ||| Emitted Lark terminals in emission order (`index = larkTermIdx`): `(larkTermName, tokIdNat)`.
-  tokIdOfName  : List (String, Nat)
-
-public export
-Eq LarkTapeMap where
-  a == b =
-    a.ruleIdOfName == b.ruleIdOfName &&
-    a.branchMap == b.branchMap &&
-    a.tokIdOfName == b.tokIdOfName
-
-public export
-Show LarkTapeMap where
-  show tm =
-    "MkLarkTapeMap { rules = " ++ show (length tm.ruleIdOfName) ++
-    ", branches = " ++ show (length tm.branchMap) ++
-    ", terminals = " ++ show (length tm.tokIdOfName) ++ " }"
-
-lookupStrNat : String -> List (String, Nat) -> Maybe Nat
-lookupStrNat _ [] = Nothing
-lookupStrNat key ((k, v) :: rest) = if k == key then Just v else lookupStrNat key rest
-
-lookupBranchGo : Nat -> Nat -> List (Nat, Nat, Nat, Nat) -> Maybe (Nat, Nat)
-lookupBranchGo _ _ [] = Nothing
-lookupBranchGo rIdx bIdx ((lr, lb, origR, origB) :: rest) =
-  if lr == rIdx && lb == bIdx then Just (origR, origB) else lookupBranchGo rIdx bIdx rest
-
-lookupListIdx : Nat -> List (String, Nat) -> Maybe Nat
-lookupListIdx _ [] = Nothing
-lookupListIdx Z ((_, v) :: _) = Just v
-lookupListIdx (S k) (_ :: rest) = lookupListIdx k rest
-
-||| Look up the original grammar rule ID for an emitted Lark rule name.
-public export
-lookupRuleId : LarkTapeMap -> String -> Maybe Nat
-lookupRuleId tm name = lookupStrNat name tm.ruleIdOfName
-
-||| Look up the `TokId` (as `Nat`) for an emitted Lark terminal name.
-public export
-lookupTokId : LarkTapeMap -> String -> Maybe Nat
-lookupTokId tm name = lookupStrNat name tm.tokIdOfName
-
-||| Look up `(origRule, origBranch)` for a Hadal `TapeReduce(larkRuleIdx, larkBranchIdx)` event.
-public export
-lookupBranch : LarkTapeMap -> (larkRuleIdx : Nat) -> (larkBranchIdx : Nat) -> Maybe (Nat, Nat)
-lookupBranch tm rIdx bIdx = lookupBranchGo rIdx bIdx tm.branchMap
-
-||| Look up the `TokId` (as `Nat`) for a Hadal `TapeTok(larkTermIdx, ...)` event.
-public export
-lookupTokByIndex : LarkTapeMap -> (larkTermIdx : Nat) -> Maybe Nat
-lookupTokByIndex tm idx = lookupListIdx idx tm.tokIdOfName
-
 ||| Static certification flags witnessed by a `CertifiedLark`.
 public export
 record LarkGuarantees where
   constructor MkLarkGuarantees
   lexEquiv        : Bool
   syntaxEquiv     : Bool
-  tapeBijection   : Bool
   layoutProjected : Bool
 
 public export
@@ -241,7 +123,6 @@ Eq LarkGuarantees where
   a == b =
     a.lexEquiv == b.lexEquiv &&
     a.syntaxEquiv == b.syntaxEquiv &&
-    a.tapeBijection == b.tapeBijection &&
     a.layoutProjected == b.layoutProjected
 
 public export
@@ -249,14 +130,11 @@ Show LarkGuarantees where
   show g =
     "MkLarkGuarantees { lexEquiv = " ++ show g.lexEquiv ++
     ", syntaxEquiv = " ++ show g.syntaxEquiv ++
-    ", tapeBijection = " ++ show g.tapeBijection ++
     ", layoutProjected = " ++ show g.layoutProjected ++ " }"
 
-||| True iff lexical equivalence, syntactic equivalence, and Hadal HDT1 tape
-||| bijection are all statically certified (`GluingStrict`).
 public export
 certifiedExact : LarkGuarantees -> Bool
-certifiedExact g = g.lexEquiv && g.syntaxEquiv && g.tapeBijection
+certifiedExact g = g.lexEquiv && g.syntaxEquiv
 
 ||| Size and structure metrics for an emitted `CertifiedLark` grammar.
 public export
@@ -284,276 +162,31 @@ Show LarkStats where
 ||| Constructor is strictly module-private; the only way to obtain a
 ||| `CertifiedLark` is via `emitLark` or `emitLarkFin`, which statically verify
 ||| lexical equivalence (under `GluingStrict`), syntactic equivalence, layout
-||| handling, size bounds, and SHA-256 / `LarkTapeMap` alignment.
+||| handling, size bounds, and SHA-256 content identity.
 export
 data CertifiedLark : (nTok : Nat) -> Type where
   MkCertifiedLark :
-    (dialect    : LarkDialect) ->
     (grammar    : String) ->
     (hash       : Sha256Digest) ->
-    (tapeMap    : LarkTapeMap) ->
     (guarantees : LarkGuarantees) ->
     (stats      : LarkStats) ->
     CertifiedLark nTok
 
 export
-larkDialect : CertifiedLark nTok -> LarkDialect
-larkDialect (MkCertifiedLark d _ _ _ _ _) = d
-
-export
 larkGrammarText : CertifiedLark nTok -> String
-larkGrammarText (MkCertifiedLark _ g _ _ _ _) = g
+larkGrammarText (MkCertifiedLark g _ _ _) = g
 
 export
 larkGrammarHash : CertifiedLark nTok -> Sha256Digest
-larkGrammarHash (MkCertifiedLark _ _ h _ _ _) = h
-
-export
-larkTapeMap : CertifiedLark nTok -> LarkTapeMap
-larkTapeMap (MkCertifiedLark _ _ _ tm _ _) = tm
+larkGrammarHash (MkCertifiedLark _ h _ _) = h
 
 export
 larkGuarantees : CertifiedLark nTok -> LarkGuarantees
-larkGuarantees (MkCertifiedLark _ _ _ _ g _) = g
+larkGuarantees (MkCertifiedLark _ _ g _) = g
 
 export
 larkStats : CertifiedLark nTok -> LarkStats
-larkStats (MkCertifiedLark _ _ _ _ _ st) = st
-
---------------------------------------------------------------------------------
--- Pure Total FIPS 180-4 SHA-256 (Bit-Exact with `Typecomb.Hadal.Tape`)
---------------------------------------------------------------------------------
-
-record ShaState where
-  constructor MkShaState
-  h0 : Bits32
-  h1 : Bits32
-  h2 : Bits32
-  h3 : Bits32
-  h4 : Bits32
-  h5 : Bits32
-  h6 : Bits32
-  h7 : Bits32
-
-record ShaWindow where
-  constructor MkShaWindow
-  w00 : Bits32
-  w01 : Bits32
-  w02 : Bits32
-  w03 : Bits32
-  w04 : Bits32
-  w05 : Bits32
-  w06 : Bits32
-  w07 : Bits32
-  w08 : Bits32
-  w09 : Bits32
-  w10 : Bits32
-  w11 : Bits32
-  w12 : Bits32
-  w13 : Bits32
-  w14 : Bits32
-  w15 : Bits32
-
-rotr32 : Bits32 -> Bits32 -> Bits32
-rotr32 x n = prim__or_Bits32 (prim__shr_Bits32 x n) (prim__shl_Bits32 x (32 - n))
-
-not32 : Bits32 -> Bits32
-not32 x = prim__xor_Bits32 x 0xffffffff
-
-sig0 : Bits32 -> Bits32
-sig0 x = prim__xor_Bits32 (prim__xor_Bits32 (rotr32 x 7) (rotr32 x 18)) (prim__shr_Bits32 x 3)
-
-sig1 : Bits32 -> Bits32
-sig1 x = prim__xor_Bits32 (prim__xor_Bits32 (rotr32 x 17) (rotr32 x 19)) (prim__shr_Bits32 x 10)
-
-capSig0 : Bits32 -> Bits32
-capSig0 x = prim__xor_Bits32 (prim__xor_Bits32 (rotr32 x 2) (rotr32 x 13)) (rotr32 x 22)
-
-capSig1 : Bits32 -> Bits32
-capSig1 x = prim__xor_Bits32 (prim__xor_Bits32 (rotr32 x 6) (rotr32 x 11)) (rotr32 x 25)
-
-shaCh : Bits32 -> Bits32 -> Bits32 -> Bits32
-shaCh x y z = prim__xor_Bits32 (prim__and_Bits32 x y) (prim__and_Bits32 (not32 x) z)
-
-shaMaj : Bits32 -> Bits32 -> Bits32 -> Bits32
-shaMaj x y z =
-  prim__xor_Bits32
-    (prim__xor_Bits32 (prim__and_Bits32 x y) (prim__and_Bits32 x z))
-    (prim__and_Bits32 y z)
-
--- Compute exact fractional 32-bit root constants mathematically via integer
--- binary search directly from the first 64 primes.
-fracSqrt32 : Integer -> Bits32
-fracSqrt32 p =
-  -- floor(sqrt(p) * 2^32) mod 2^32 = floor(sqrt(p * 2^64)) mod 2^32
-  let scaled : Integer = p * 18446744073709551616
-      root = isqrtInt 40 scaled 0 34359738368
-  in cast (root `mod` 4294967296)
-  where
-    isqrtInt : Nat -> Integer -> Integer -> Integer -> Integer
-    isqrtInt Z _ lo _ = lo
-    isqrtInt (S k) target lo hi =
-      if lo >= hi then lo
-      else
-        let mid = (lo + hi + 1) `div` 2
-        in if mid * mid <= target
-             then isqrtInt k target mid hi
-             else isqrtInt k target lo (mid - 1)
-
-fracCbrt32 : Integer -> Bits32
-fracCbrt32 p =
-  -- floor(cbrt(p) * 2^32) mod 2^32 = floor(cbrt(p * 2^96)) mod 2^32
-  let scaled : Integer = p * 79228162514264337593543950336
-      root = icbrtInt 40 scaled 0 34359738368
-  in cast (root `mod` 4294967296)
-  where
-    icbrtInt : Nat -> Integer -> Integer -> Integer -> Integer
-    icbrtInt Z _ lo _ = lo
-    icbrtInt (S k) target lo hi =
-      if lo >= hi then lo
-      else
-        let mid = (lo + hi + 1) `div` 2
-        in if mid * mid * mid <= target
-             then icbrtInt k target mid hi
-             else icbrtInt k target lo (mid - 1)
-
-first64Primes : List Integer
-first64Primes =
-  [   2,   3,   5,   7,  11,  13,  17,  19
-  ,  23,  29,  31,  37,  41,  43,  47,  53
-  ,  59,  61,  67,  71,  73,  79,  83,  89
-  ,  97, 101, 103, 107, 109, 113, 127, 131
-  , 137, 139, 149, 151, 157, 163, 167, 173
-  , 179, 181, 191, 193, 197, 199, 211, 223
-  , 227, 229, 233, 239, 241, 251, 257, 263
-  , 269, 271, 277, 281, 283, 293, 307, 311
-  ]
-
-sha256Init : ShaState
-sha256Init =
-  MkShaState
-    (fracSqrt32 2) (fracSqrt32 3) (fracSqrt32 5) (fracSqrt32 7)
-    (fracSqrt32 11) (fracSqrt32 13) (fracSqrt32 17) (fracSqrt32 19)
-
-sha256RoundConsts : List Bits32
-sha256RoundConsts = map fracCbrt32 first64Primes
-
-sha256Rounds : List Bits32 -> ShaWindow -> ShaState -> ShaState
-sha256Rounds [] _ st = st
-sha256Rounds (k :: ks) win st =
-  let w = win.w00
-      t1 = st.h7 + capSig1 st.h4 + shaCh st.h4 st.h5 st.h6 + k + w
-      t2 = capSig0 st.h0 + shaMaj st.h0 st.h1 st.h2
-      st' = MkShaState (t1 + t2) st.h0 st.h1 st.h2 (st.h3 + t1) st.h4 st.h5 st.h6
-      wNext = sig1 win.w14 + win.w09 + sig0 win.w01 + win.w00
-      win' = MkShaWindow
-               win.w01 win.w02 win.w03 win.w04
-               win.w05 win.w06 win.w07 win.w08
-               win.w09 win.w10 win.w11 win.w12
-               win.w13 win.w14 win.w15 wNext
-  in sha256Rounds ks win' st'
-
-compressBlock : List Bits32 -> ShaState -> ShaWindow -> ShaState
-compressBlock ks st win =
-  let res = sha256Rounds ks win st
-  in MkShaState
-       (st.h0 + res.h0) (st.h1 + res.h1) (st.h2 + res.h2) (st.h3 + res.h3)
-       (st.h4 + res.h4) (st.h5 + res.h5) (st.h6 + res.h6) (st.h7 + res.h7)
-
-packBe32 : Bits8 -> Bits8 -> Bits8 -> Bits8 -> Bits32
-packBe32 b0 b1 b2 b3 =
-  prim__shl_Bits32 (cast b0) 24
-  .|. prim__shl_Bits32 (cast b1) 16
-  .|. prim__shl_Bits32 (cast b2) 8
-  .|. cast b3
-
-peelWord32 : List Bits8 -> (Bits32, List Bits8)
-peelWord32 (b0 :: b1 :: b2 :: b3 :: rest) = (packBe32 b0 b1 b2 b3, rest)
-peelWord32 (b0 :: b1 :: b2 :: [])         = (packBe32 b0 b1 b2 0, [])
-peelWord32 (b0 :: b1 :: [])               = (packBe32 b0 b1 0 0, [])
-peelWord32 (b0 :: [])                     = (packBe32 b0 0 0 0, [])
-peelWord32 []                             = (0, [])
-
-compressBlocksGo : List Bits32 -> Nat -> ShaState -> List Bits8 -> ShaState
-compressBlocksGo _ Z st _ = st
-compressBlocksGo _ _ st [] = st
-compressBlocksGo ks (S fuel) st bs =
-  let (w00, r01) = peelWord32 bs
-      (w01, r02) = peelWord32 r01
-      (w02, r03) = peelWord32 r02
-      (w03, r04) = peelWord32 r03
-      (w04, r05) = peelWord32 r04
-      (w05, r06) = peelWord32 r05
-      (w06, r07) = peelWord32 r06
-      (w07, r08) = peelWord32 r07
-      (w08, r09) = peelWord32 r08
-      (w09, r10) = peelWord32 r09
-      (w10, r11) = peelWord32 r10
-      (w11, r12) = peelWord32 r11
-      (w12, r13) = peelWord32 r12
-      (w13, r14) = peelWord32 r13
-      (w14, r15) = peelWord32 r14
-      (w15, rem) = peelWord32 r15
-      win = MkShaWindow w00 w01 w02 w03 w04 w05 w06 w07
-                        w08 w09 w10 w11 w12 w13 w14 w15
-  in compressBlocksGo ks fuel (compressBlock ks st win) rem
-
-padSha256Bytes : List Bits8 -> (Nat, List Bits8)
-padSha256Bytes raw =
-  let byteLen = length raw
-      bitLen : Bits64 = cast byteLen * 8
-      rem = modNatNZ (S byteLen) 64 ItIsSucc
-      zeroCount = if rem <= 56 then minus 56 rem else minus 120 rem
-      lenBytes : List Bits8 =
-        [ cast (prim__shr_Bits64 bitLen 56 .&. 0xff)
-        , cast (prim__shr_Bits64 bitLen 48 .&. 0xff)
-        , cast (prim__shr_Bits64 bitLen 40 .&. 0xff)
-        , cast (prim__shr_Bits64 bitLen 32 .&. 0xff)
-        , cast (prim__shr_Bits64 bitLen 24 .&. 0xff)
-        , cast (prim__shr_Bits64 bitLen 16 .&. 0xff)
-        , cast (prim__shr_Bits64 bitLen 8  .&. 0xff)
-        , cast (bitLen .&. 0xff)
-        ]
-      padded = raw ++ (0x80 :: Data.List.replicate zeroCount (the Bits8 0)) ++ lenBytes
-      nBlocks = S (divNatNZ (S (byteLen + zeroCount + 8)) 64 ItIsSucc)
-  in (nBlocks, padded)
-
-packBePairToLe64 : Bits32 -> Bits32 -> Bits64
-packBePairToLe64 hi lo =
-  let b0 : Bits64 = cast (prim__shr_Bits32 hi 24 .&. 0xff)
-      b1 : Bits64 = cast (prim__shr_Bits32 hi 16 .&. 0xff)
-      b2 : Bits64 = cast (prim__shr_Bits32 hi 8  .&. 0xff)
-      b3 : Bits64 = cast (hi .&. 0xff)
-      b4 : Bits64 = cast (prim__shr_Bits32 lo 24 .&. 0xff)
-      b5 : Bits64 = cast (prim__shr_Bits32 lo 16 .&. 0xff)
-      b6 : Bits64 = cast (prim__shr_Bits32 lo 8  .&. 0xff)
-      b7 : Bits64 = cast (lo .&. 0xff)
-  in b0
-     .|. prim__shl_Bits64 b1 8
-     .|. prim__shl_Bits64 b2 16
-     .|. prim__shl_Bits64 b3 24
-     .|. prim__shl_Bits64 b4 32
-     .|. prim__shl_Bits64 b5 40
-     .|. prim__shl_Bits64 b6 48
-     .|. prim__shl_Bits64 b7 56
-
-||| Pure total FIPS 180-4 SHA-256 over raw bytes, returning `Sha256Digest` in
-||| exact `HDT1` 32-byte header layout (four little-endian `Bits64` words).
-public export
-sha256Bytes : List Bits8 -> Sha256Digest
-sha256Bytes raw =
-  let (nBlocks, padded) = padSha256Bytes raw
-      finalSt = compressBlocksGo sha256RoundConsts nBlocks sha256Init padded
-  in MkSha256
-       (packBePairToLe64 finalSt.h0 finalSt.h1)
-       (packBePairToLe64 finalSt.h2 finalSt.h3)
-       (packBePairToLe64 finalSt.h4 finalSt.h5)
-       (packBePairToLe64 finalSt.h6 finalSt.h7)
-
-||| Pure total FIPS 180-4 SHA-256 over the exact UTF-8 byte sequence of `s`.
-public export
-sha256String : String -> Sha256Digest
-sha256String s = sha256Bytes (encodeStringUtf8 s)
+larkStats (MkCertifiedLark _ _ _ st) = st
 
 --------------------------------------------------------------------------------
 -- Boolean `RxAnd`/`RxNot` DFA-to-Regex State Elimination Fallback
@@ -1701,7 +1334,7 @@ lookupPartBucket k ((k0, cid) :: rest) = if k == k0 then Just cid else lookupPar
 
 ||| Exact Moore partition-refinement deduplication of bisimilar `KindRule`
 ||| definitions preserving `(origRule, origTarget)` on every branch and 100%
-||| exact `LarkTapeMap` derivation bijection.
+||| original branch identities.
 dedupSymRules : List (SymRuleDef nTok) -> List (SymRuleDef nTok)
 dedupSymRules rules =
   let (initMap, initCnt) = initPartition rules EMEmpty 1
@@ -2677,7 +2310,7 @@ buildExplicitSymRules {nTok} g reachOrder nullVec hasNE firstVec lastVec cert =
               in Right tbl2
 
 --------------------------------------------------------------------------------
--- Single O(N) Final Formatting Pass (Compact or Readable + Exact `LarkTapeMap`)
+-- Single O(N) Final Formatting Pass (Compact or Readable)
 --------------------------------------------------------------------------------
 
 isAsciiAlphaNum : Char -> Bool
@@ -2810,20 +2443,19 @@ ensureCasePrefix upper s =
 
 assignTermNames : {nTok : Nat} -> Bool -> (Fin nTok -> String) ->
                   List (SymTermDef nTok) ->
-                  (Vect nTok String, List (String, Nat))
+                  Vect nTok String
 assignTermNames {nTok} compact tokNameFn terms =
-  go 0 terms [] (replicate nTok "T_UNKNOWN") [<]
+  go 0 terms [] (replicate nTok "T_UNKNOWN")
   where
-    go : Nat -> List (SymTermDef nTok) -> List String -> Vect nTok String ->
-         SnocList (String, Nat) -> (Vect nTok String, List (String, Nat))
-    go _ [] _ vec acc = (vec, acc <>> [])
-    go idx (td :: rest) used vec acc =
+    go : Nat -> List (SymTermDef nTok) -> List String -> Vect nTok String -> Vect nTok String
+    go _ [] _ vec = vec
+    go idx (td :: rest) used vec =
       let base = if compact then "T" ++ show idx else ensureCasePrefix True (sanitizeIdent True (tokNameFn td.tokId))
           (nm, used1) = allocUniqueIdent base used
-      in go (S idx) rest used1 (replaceAt td.tokId nm vec) (acc :< (nm, finToNat td.tokId))
+      in go (S idx) rest used1 (replaceAt td.tokId nm vec)
 
 assignRuleNames : Bool -> (Nat -> String) -> Bool -> List (SymRuleDef nTok) ->
-                  (EmitMap String, String, String, List (String, Nat))
+                  (EmitMap String, String, String)
 assignRuleNames compact ruleNameFn explicitSep rules =
   let used0 : List String = ["start"]
       (wsOptName, used1) =
@@ -2832,21 +2464,21 @@ assignRuleNames compact ruleNameFn explicitSep rules =
       (wsReqName, used2) =
         if explicitSep then allocUniqueIdent (if compact then "w1" else "sp") used1
         else ("", used1)
-  in go 0 rules used2 wsOptName wsReqName EMEmpty [<]
+  in go 0 rules used2 wsOptName wsReqName EMEmpty
   where
     go : Nat -> List (SymRuleDef nTok) -> List String -> String -> String ->
-         EmitMap String -> SnocList (String, Nat) ->
-         (EmitMap String, String, String, List (String, Nat))
-    go _ [] _ wsOpt wsReq idMap tapePairs =
-      (idMap, wsOpt, wsReq, tapePairs <>> [])
-    go cIdx (r :: rs) used wsOpt wsReq idMap tapePairs =
+         EmitMap String ->
+         (EmitMap String, String, String)
+    go _ [] _ wsOpt wsReq idMap =
+      (idMap, wsOpt, wsReq)
+    go cIdx (r :: rs) used wsOpt wsReq idMap =
       case r.kind of
         KindStart =>
-          go cIdx rs used wsOpt wsReq (emInsert (cast r.id) "start" idMap) (tapePairs :< ("start", r.origRule))
+          go cIdx rs used wsOpt wsReq (emInsert (cast r.id) "start" idMap)
         KindWsOpt =>
-          go cIdx rs used wsOpt wsReq (emInsert (cast r.id) wsOpt idMap) (tapePairs :< (wsOpt, r.origRule))
+          go cIdx rs used wsOpt wsReq (emInsert (cast r.id) wsOpt idMap)
         KindWsReq =>
-          go cIdx rs used wsOpt wsReq (emInsert (cast r.id) wsReq idMap) (tapePairs :< (wsReq, r.origRule))
+          go cIdx rs used wsOpt wsReq (emInsert (cast r.id) wsReq idMap)
         KindRule =>
           let (nm, used1, nextC) =
                 if compact then
@@ -2859,28 +2491,12 @@ assignRuleNames compact ruleNameFn explicitSep rules =
                       base = ensureCasePrefix False (sanitizeIdent False (ruleNameFn r.origRule)) ++ stSuf ++ r.tagSuffix
                       (rn, u1) = allocUniqueIdent base used
                   in (rn, u1, cIdx)
-          in go nextC rs used1 wsOpt wsReq (emInsert (cast r.id) nm idMap) (tapePairs :< (nm, r.origRule))
+          in go nextC rs used1 wsOpt wsReq (emInsert (cast r.id) nm idMap)
 
-collectBranchMap : Nat -> List (SymRuleDef nTok) -> SnocList (Nat, Nat, Nat, Nat) ->
-                   List (Nat, Nat, Nat, Nat)
-collectBranchMap _ [] acc = acc <>> []
-collectBranchMap rIdx (r :: rs) acc =
-  let acc1 = goBrs 0 r.branches acc
-  in collectBranchMap (S rIdx) rs acc1
-  where
-    goBrs : Nat -> List (SymBranch nTok) -> SnocList (Nat, Nat, Nat, Nat) ->
-            SnocList (Nat, Nat, Nat, Nat)
-    goBrs _ [] a = a
-    goBrs bIdx (b :: bs) a =
-      let a1 = case b.origTarget of
-                 Nothing => a
-                 Just (origR, origB) => a :< (rIdx, bIdx, origR, origB)
-      in goBrs (S bIdx) bs a1
-
-renderLarkDoc : {nTok : Nat} -> LarkOptions nTok -> LarkDoc nTok -> (String, LarkTapeMap)
+renderLarkDoc : {nTok : Nat} -> LarkOptions nTok -> LarkDoc nTok -> String
 renderLarkDoc opts doc =
-  let (termVec, tokIdPairs) = assignTermNames opts.compact opts.tokenNames doc.terms
-      (ruleIdMap, wsOptName, wsReqName, ruleNamePairs) =
+  let termVec = assignTermNames opts.compact opts.tokenNames doc.terms
+      (ruleIdMap, wsOptName, wsReqName) =
         assignRuleNames opts.compact opts.ruleNames doc.explicitSepMode doc.rules
       ruleNameOf : Nat -> String = \rid => fromMaybe "r_unknown" (emLookup (cast rid) ruleIdMap)
       termNameOf : Fin nTok -> String = \tid => index tid termVec
@@ -2897,9 +2513,7 @@ renderLarkDoc opts doc =
       sep2 = if not opts.compact && not (isNil ignoreLines) then [""] else []
       allLines = ruleLines ++ sep1 ++ termLines ++ sep2 ++ ignoreLines
       text = joinLines allLines
-      brMap = collectBranchMap 0 doc.rules [<]
-      tapeMap = MkLarkTapeMap ruleNamePairs brMap tokIdPairs
-  in (text, tapeMap)
+  in text
   where
     renderRule : Bool -> (Nat -> String) -> (SymExpr nTok -> String) ->
                  SymRuleDef nTok -> List String
@@ -2995,7 +2609,7 @@ emitFromFlat opts g analysis dfa rxOf layoutProjected =
                  symRules = dedupSymRules rawRules
                  ignoreToks = if cert.useIgnoreDirective then cert.allSkipToks else []
                  doc = MkLarkDoc symRules terms ignoreToks cert.explicitSepMode
-                 (grammarText, tapeMap) = renderLarkDoc opts doc
+                 grammarText = renderLarkDoc opts doc
                  rawBytes = encodeStringUtf8 grammarText
                  actualBytes = length rawBytes
                  buildArt : Either (List (LarkProblem (TokId nTok) Nat)) (CertifiedLark nTok)
@@ -3003,10 +2617,10 @@ emitFromFlat opts g analysis dfa rxOf layoutProjected =
                    let digest = sha256Bytes rawBytes
                        guarantees =
                          case opts.gluingStrategy of
-                           GluingStrict      => MkLarkGuarantees True  True True  layoutProjected
-                           GluingAllowUnsafe => MkLarkGuarantees False True False layoutProjected
-                       stats = MkLarkStats actualBytes (length tapeMap.ruleIdOfName) (length tapeMap.tokIdOfName)
-                   in Right (MkCertifiedLark opts.dialect grammarText digest tapeMap guarantees stats)
+                           GluingStrict      => MkLarkGuarantees True True layoutProjected
+                           GluingAllowUnsafe => MkLarkGuarantees False True layoutProjected
+                       stats = MkLarkStats actualBytes (length symRules) (length terms)
+                   in Right (MkCertifiedLark grammarText digest guarantees stats)
              in case opts.maxBytes of
                   Nothing => buildArt
                   Just lim =>
@@ -3015,7 +2629,7 @@ emitFromFlat opts g analysis dfa rxOf layoutProjected =
                       else buildArt
 
 ||| Certify and emit a `Fin`-indexed `VerifiedGrammar` into an unforgeable
-||| `CertifiedLark` for `OpenAiLark` or `HadalLark`.
+||| `CertifiedLark` for hosted OpenAI grammars.
 export
 emitLarkFin : {nTok : Nat} ->
               LarkOptions nTok ->
@@ -3056,7 +2670,7 @@ mapLarkProblemTok _ UnrepresentableSelect = UnrepresentableSelect
 mapLarkProblemTok _ (GrammarTooLarge actual limit) = GrammarTooLarge actual limit
 
 ||| Certify and emit a `VerifiedGrammar` over any closed `Finite tok` vocabulary
-||| into an unforgeable `CertifiedLark` for `OpenAiLark` or `HadalLark`.
+||| into an unforgeable `CertifiedLark` for hosted OpenAI grammars.
 export
 emitLark : {0 tok : Type} -> Finite tok => {nTok : Nat} ->
            (0 eq : card {t = tok} = nTok) ->

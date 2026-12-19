@@ -24,6 +24,8 @@ export interface EncodedGrammar {
 	readonly ruleNames: readonly string[]
 	readonly actions: readonly (readonly BranchAction[])[]
 	readonly jsonRootSchema: JsonSchemaNode | null
+	readonly hasJsonValidator: boolean
+	readonly childKinds: readonly (readonly (readonly number[])[])[]
 }
 
 class BinWriter {
@@ -114,6 +116,27 @@ type EncSynAst =
 			readonly words: readonly bigint[]
 			readonly sub: EncSynAst
 	  }
+
+/** Parser events carry a high bit on reductions. Derive expected children before erasing the AST. */
+function childKinds(ast: EncSynAst): number[] {
+	switch (ast.tag) {
+		case "Tok":
+			return [ast.tokIdx]
+		case "Ref":
+			return [(ast.ruleIdx | 0x80000000) >>> 0]
+		case "Guard":
+			return childKinds(ast.sub)
+		case "Seq":
+			return [...childKinds(ast.a), ...childKinds(ast.b)]
+		case "Fail":
+		case "Pure":
+			return []
+		case "Alt":
+			throw new Error("Unlowered alternative in branch action")
+		default:
+			return assertNever(ast)
+	}
+}
 
 function writeEncSynAst(w: BinWriter, ast: EncSynAst): void {
 	switch (ast.tag) {
@@ -314,15 +337,17 @@ const refAst = (ruleIdx: number, forbidLo = 0, forbidHi = 0): EncSynAst => ({
 	forbidLo,
 	forbidHi
 })
-const seqAst = (parts: readonly EncSynAst[]): EncSynAst =>
-	parts.reduceRight<EncSynAst>(
-		(acc, p) => (acc.tag === "Pure" ? p : { tag: "Seq", a: p, b: acc }),
-		{ tag: "Pure" }
-	)
-const altAst = (bs: readonly EncSynAst[]): EncSynAst =>
-	bs.reduceRight<EncSynAst>((acc, b) => (acc.tag === "Fail" ? b : { tag: "Alt", a: b, b: acc }), {
-		tag: "Fail"
-	})
+// Keep depth logarithmic through both host traversal and the kernel's prefix decoder.
+function balancedAst(tag: "Seq" | "Alt", parts: readonly EncSynAst[]): EncSynAst {
+	const combine = (start: number, end: number): EncSynAst => {
+		if (end - start < 2) return parts[start] ?? (tag === "Seq" ? { tag: "Pure" } : { tag: "Fail" })
+		const mid = Math.floor((start + end) / 2)
+		return { tag, a: combine(start, mid), b: combine(mid, end) }
+	}
+	return combine(0, parts.length)
+}
+const seqAst = (parts: readonly EncSynAst[]): EncSynAst => balancedAst("Seq", parts)
+const altAst = (parts: readonly EncSynAst[]): EncSynAst => balancedAst("Alt", parts)
 const composeMap = (outer: ErasedMapFn, inner: ErasedMapFn | null): ErasedMapFn =>
 	inner === null ? outer : (v, span) => outer(inner(v, span), span)
 
@@ -878,6 +903,23 @@ export function encodeGrammarToTgs1(
 		}
 	}
 
+	const children = ruleBodies.map((body) =>
+		body === null
+			? []
+			: body.tag === "Plain"
+				? body.branches.map(childKinds)
+				: body.branches.map((br) => childKinds(br.ast))
+	)
+	const reachable = new Set([entryRuleId])
+	if (sharedJsonValRuleId !== null) {
+		for (const ruleId of reachable) {
+			for (const kinds of children[ruleId] ?? []) {
+				for (const child of kinds) {
+					if (child >= 0x80000000) reachable.add(child & 0x7fffffff)
+				}
+			}
+		}
+	}
 	return {
 		specBytes: w.finish(),
 		entryRuleId,
@@ -885,6 +927,8 @@ export function encodeGrammarToTgs1(
 		entryLabel: def.labels.get(entry) ?? null,
 		ruleNames,
 		actions: ruleActions,
+		hasJsonValidator: sharedJsonValRuleId !== null && reachable.has(sharedJsonValRuleId),
+		childKinds: children,
 		jsonRootSchema: jsonRoots.get(entry) ?? null
 	}
 }

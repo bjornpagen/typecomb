@@ -43,6 +43,11 @@ MODE="${1:-all}"
 build_upstream() {
   echo "[build-idris] Building idris/typecomb.ipkg with upstream stock Idris 2 (--total -Werror)..."
   (cd "${REPO_ROOT}/idris" && rm -rf build && "${UPSTREAM_IDRIS2}" --build typecomb.ipkg)
+  echo "[build-idris] Checking native TCB1 bytes on upstream Idris 2..."
+  mkdir -p "${BUILD_DIR}/upstream"
+  (cd "${REPO_ROOT}" && "${UPSTREAM_IDRIS2}" --total -Werror \
+    --source-dir idris/test --build-dir idris/build --output-dir "${BUILD_DIR}/upstream" \
+    -o hadal-parity idris/test/HadalParity.idr && "${BUILD_DIR}/upstream/hadal-parity")
 }
 
 build_pkg() {

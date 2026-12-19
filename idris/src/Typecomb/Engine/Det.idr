@@ -10,8 +10,8 @@
 ||| - 1 single `getInt16` lookup per nonterminal dispatch
 ||| - Handles 100,000+ nested delimiters and left-recursive Pratt chains with
 |||   zero native call-stack recursion
-||| - Emits post-order `"HDT1"` `TapeEvent`s via zero-allocation `foldDet`,
-|||   `parseDetEvents`, or single-pass `parseDetHdt1`
+||| - Emits post-order `TapeEvent`s via zero-allocation `foldDet`,
+|||   `parseDetEvents`, and direct recognition.
 ||| - Computes exact cold-path expected token sets directly from `predictTable`
 module Typecomb.Engine.Det
 
@@ -30,7 +30,7 @@ import Typecomb.Core.Error
 import Typecomb.Core.Finite
 import Typecomb.Core.Syn
 import Typecomb.Engine.Sppf
-import Typecomb.Hadal.Tape
+import Typecomb.Engine.Event
 
 %default total
 
@@ -1317,23 +1317,3 @@ parseDetEvents tbl tape = do
     Left (Left err) => pure (Left err)
     Left (Right ()) => pure (Right [])
     Right snoc      => pure (Right (snoc <>> []))
-
-||| Single-pass Tier 0 parse emitting a verified, ready-to-cross 48-byte-header
-||| `"HDT1"` binary buffer (`(buf, byteLen)`) with ZERO intermediate event list.
-export
-parseDetHdt1 : {nTok : Nat} -> HasIO io =>
-               DetTables nTok -> Sha256Digest -> TokenTape ->
-               io (Either (ParseError (TokId nTok)) (Buffer, Int))
-parseDetHdt1 tbl sha tape = do
-  let initCap = max 32 (tape.count + tape.count)
-  Just w0 <- newHdt1EventWriter initCap
-    | Nothing => pure (Left (CustomDiag 0 1))
-  res <- runDetCore True tbl tape w0 $ \w, ev => pushHdt1Event w ev
-  case res of
-    Left (Left err) => pure (Left err)
-    Left (Right _)  => pure (Left (CustomDiag 0 1))
-    Right finalW => do
-      enc <- finalizeHdt1Writer sha tape.src finalW
-      case enc of
-        Left _     => pure (Left (CustomDiag 0 1))
-        Right pair => pure (Right pair)

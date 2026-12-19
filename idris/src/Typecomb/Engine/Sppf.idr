@@ -5,10 +5,9 @@
 ||| Provides:
 ||| - Dense `Int`-indexed `SppfNode` / `PackedFamily` / `LeoStep` arenas (`IntArena`)
 |||   with zero `Maybe` element boxing and zero `Nat` cursor overhead.
-||| - Zero-`Nat` binary-split total loops (`whileBinary`, `forIntRange`) and
-|||   direct growable `"HDT1"` event buffer encoder shared by `Det`, `Gll`, and `Sppf`.
+||| - Zero-`Nat` binary-split total loops (`whileBinary`, `forIntRange`).
 ||| - ONE unified iterative walker (`walkSppf`) supporting both strict unambiguity
-|||   checking (`extractEvents`, `encodeSppfHdt1`) and deterministic first-branch
+|||   checking (`extractEvents`) and deterministic first-branch
 |||   extraction (`extractFirstEvents`), unrolling Leo right-recursion chains
 |||   directly into outermost-first `TaskReduce` frames with zero call-stack recursion.
 module Typecomb.Engine.Sppf
@@ -19,7 +18,7 @@ import Data.IOArray.Prims
 import Data.List
 import Data.SnocList
 import Typecomb.Core.Cursor
-import Typecomb.Hadal.Tape
+import Typecomb.Engine.Event
 
 %default total
 
@@ -213,7 +212,7 @@ clearIntArena : HasIO io => IntArena a -> io ()
 clearIntArena (MkIntArena cell) = primIO (clearIntArenaPrim cell)
 
 ------------------------------------------------------------------------------
--- Shared SourceBuf Copy & Growable HDT1 Binary Event Buffer Writer
+-- Shared SourceBuf Copy and span extraction
 ------------------------------------------------------------------------------
 
 ||| Clamp machine `Int` `x` into `[lo, hi]`.
@@ -261,112 +260,6 @@ copyBufBytes src srcOff len dst dstOff =
       setBits8 dst (dstOff + bi) b
       pure (Right {a = ()} ())
     pure ()
-
-||| Copy all bytes `[0, sourceLen src)` from a `SourceBuf` into `dst` at `dstOff`
-||| using 8-byte `u64At` loads plus a `< 8`-byte tail (zero `String` allocation,
-||| 100% bounds-safe on both stock Idris 2 and `idris-llvm`).
-export
-copySourceBytesToBuf : HasIO io => SourceBuf -> Buffer -> (dstOff : Int) -> io ()
-copySourceBytesToBuf src dst dstOff = do
-  let totalLen = sourceLen src
-  when (totalLen > 0) $ do
-    let fullWords = prim__shr_Int totalLen 3
-    let wordBytes = prim__shl_Int fullWords 3
-    _ <- forIntRange 0 fullWords () $ \wi, () => do
-      let off = prim__shl_Int wi 3
-      w <- u64At src off
-      setBits64 dst (dstOff + off) w
-      pure (Right {a = ()} ())
-    _ <- forIntRange wordBytes totalLen () $ \bi, () => do
-      b <- byteAt src bi
-      setBits8 dst (dstOff + bi) b
-      pure (Right {a = ()} ())
-    pure ()
-
-||| Growable flat `Buffer` accumulating 16-byte `"HDT1"` post-order events
-||| starting at byte offset `48` (`hdt1HeaderBytes`).
-export
-record Hdt1EventWriter where
-  constructor MkHdt1EventWriter
-  ewCount : Int
-  ewCap   : Int
-  ewBuf   : Buffer
-
-export
-newHdt1EventWriter : HasIO io => (initEvents : Int) -> io (Maybe Hdt1EventWriter)
-newHdt1EventWriter initEvents = do
-  let cap = if initEvents < 32 then 32 else initEvents
-  let bytes = hdt1HeaderBytes + prim__shl_Int cap 4
-  Just buf <- newBuffer bytes
-    | Nothing => pure Nothing
-  pure (Just (MkHdt1EventWriter 0 cap buf))
-
-growHdt1EventWriter : HasIO io => Hdt1EventWriter -> io (Maybe Hdt1EventWriter)
-growHdt1EventWriter w = do
-  let newCap = if w.ewCap < 32 then 32 else w.ewCap + w.ewCap
-  let newBytes = hdt1HeaderBytes + prim__shl_Int newCap 4
-  Just newBuf <- newBuffer newBytes
-    | Nothing => pure Nothing
-  let usedBytes = hdt1HeaderBytes + prim__shl_Int w.ewCount 4
-  when (usedBytes > 0) (copyBufBytes w.ewBuf 0 usedBytes newBuf 0)
-  pure (Just (MkHdt1EventWriter w.ewCount newCap newBuf))
-
-writeHdt1EventRaw : HasIO io => Buffer -> Int -> TapeEvent -> io ()
-writeHdt1EventRaw buf off (TapeTok tid aux s e) = do
-  setBits32 buf off       (tid .&. hdt1IdMask)
-  setBits32 buf (off + 4) aux
-  setBits32 buf (off + 8) s
-  setBits32 buf (off + 12) e
-writeHdt1EventRaw buf off (TapeReduce rid bidx s e) = do
-  setBits32 buf off       (hdt1TagMask .|. (rid .&. hdt1IdMask))
-  setBits32 buf (off + 4) bidx
-  setBits32 buf (off + 8) s
-  setBits32 buf (off + 12) e
-
-||| Append one `TapeEvent` directly into the growable `"HDT1"` writer buffer.
-export
-pushHdt1Event : HasIO io => Hdt1EventWriter -> TapeEvent -> io (Either TapeError Hdt1EventWriter)
-pushHdt1Event w0 ev = do
-  w <- if w0.ewCount >= w0.ewCap
-         then do
-           Just wg <- growHdt1EventWriter w0
-             | Nothing => pure w0
-           pure wg
-         else pure w0
-  if w.ewCount >= w.ewCap
-    then pure (Left (ErrBufferAllocFailed (hdt1HeaderBytes + prim__shl_Int (w.ewCap + w.ewCap) 4)))
-    else do
-      let off = hdt1HeaderBytes + prim__shl_Int w.ewCount 4
-      writeHdt1EventRaw w.ewBuf off ev
-      pure (Right (MkHdt1EventWriter (w.ewCount + 1) w.ewCap w.ewBuf))
-
-||| Finalize an `Hdt1EventWriter` into a self-contained, exact-size `"HDT1"`
-||| binary `Buffer` (48-byte header + post-order events + embedded UTF-8 source).
-export
-finalizeHdt1Writer : HasIO io =>
-                     Sha256Digest ->
-                     SourceBuf ->
-                     Hdt1EventWriter ->
-                     io (Either TapeError (Buffer, Int))
-finalizeHdt1Writer sha src w = do
-  let textLen = sourceLen src
-  let safeTextLen = if textLen < 0 then 0 else textLen
-  let eventsBytes = prim__shl_Int w.ewCount 4
-  let eventsEnd = hdt1HeaderBytes + eventsBytes
-  let totalBytes = eventsEnd + safeTextLen
-  Just outBuf <- newBuffer totalBytes
-    | Nothing => pure (Left (ErrBufferAllocFailed totalBytes))
-  setBits32 outBuf 0  hdt1Magic
-  setBits32 outBuf 4  hdt1FlagUnambiguous
-  setBits64 outBuf 8  sha.w0
-  setBits64 outBuf 16 sha.w1
-  setBits64 outBuf 24 sha.w2
-  setBits64 outBuf 32 sha.w3
-  setBits32 outBuf 40 (cast w.ewCount)
-  setBits32 outBuf 44 (cast safeTextLen)
-  when (eventsBytes > 0) (copyBufBytes w.ewBuf hdt1HeaderBytes eventsBytes outBuf hdt1HeaderBytes)
-  copySourceBytesToBuf src outBuf eventsEnd
-  pure (Right (outBuf, totalBytes))
 
 ------------------------------------------------------------------------------
 -- Dense-Indexed SPPF Types (Closed Sums, Zero Cyclic Pointers)
@@ -673,7 +566,7 @@ checkNontermAmbig forest origRule leftPos rightPos fams leos =
       [_]  => pure Nothing
 
 ||| ONE unified iterative SPPF walker driving unambiguity checking, post-order
-||| `TapeEvent` folding, first-branch extraction, and direct `"HDT1"` encoding.
+||| `TapeEvent` folding, first-branch extraction.
 |||
 ||| Unrolls Leo chains directly into outermost-first `TaskReduce` frames on the
 ||| single flat `IntArena WalkTask` stack — zero call-stack recursion!
@@ -776,7 +669,7 @@ walkSppf failOnAmbig forest init step = do
         Right finalAcc => pure (Right finalAcc)
 
 ------------------------------------------------------------------------------
--- Public Extraction & Direct HDT1 Binary Encoding Entry Points
+-- Public Extraction Entry Points
 ------------------------------------------------------------------------------
 
 ||| Check unambiguity and extract all post-order `TapeEvent`s in ONE iterative walk.
@@ -800,27 +693,3 @@ extractFirstEvents forest = do
   case res of
     Left _     => pure []
     Right snoc => pure (snoc <>> [])
-
-||| Emit a bit-exact, self-contained `"HDT1"` binary tape directly from an
-||| unambiguous `SppfForest` in ONE iterative walk (no intermediate event list).
-export
-encodeSppfHdt1 : HasIO io => Sha256Digest -> SppfForest -> io (Either AmbiguityWitness (Buffer, Int))
-encodeSppfHdt1 sha forest = do
-  let initCap = max 32 (forest.tape.count + forest.tape.count)
-  Just w0 <- newHdt1EventWriter initCap
-    | Nothing => do
-        b <- emptyBuffer
-        pure (Right (b, 0))
-  res <- walkSppf True forest w0 $ \w, ev => pushHdt1Event w ev
-  case res of
-    Left (Left witness) => pure (Left witness)
-    Left (Right _) => do
-      b <- emptyBuffer
-      pure (Right (b, 0))
-    Right finalW => do
-      enc <- finalizeHdt1Writer sha forest.tape.src finalW
-      case enc of
-        Left _ => do
-          b <- emptyBuffer
-          pure (Right (b, 0))
-        Right pair => pure (Right pair)

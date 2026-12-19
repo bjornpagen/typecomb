@@ -40,7 +40,8 @@ import Typecomb.Core.Finite
 import Typecomb.Core.Prec
 import Typecomb.Core.Syn
 import Typecomb.Direct
-import Typecomb.Hadal.Tape
+import Typecomb.Core.Digest
+import Typecomb.Engine.Event
 import Typecomb.Lark.Emit
 import Typecomb.Lark.RegexEmit
 import Typecomb.Layout
@@ -155,7 +156,9 @@ auditedFiles =
   , "idris/src/Typecomb/Lex/Swar.idr"
   , "idris/src/Typecomb/Direct.idr"
   , "idris/src/Typecomb/Layout.idr"
-  , "idris/src/Typecomb/Hadal/Tape.idr"
+  , "idris/src/Typecomb/Core/Digest.idr"
+  , "idris/src/Typecomb/Engine/Event.idr"
+  , "idris/src/Typecomb/Compile/ByteGrammar.idr"
   , "idris/src/Typecomb/Lark/RegexEmit.idr"
   , "idris/src/Typecomb/Lark/Emit.idr"
   , "idris/src/Typecomb/Engine/Sppf.idr"
@@ -332,7 +335,6 @@ main = do
             checkFiniteRoundTrip Assoc &&
             checkFiniteRoundTrip IncomparablePolicy &&
             checkFiniteRoundTrip ExecTier &&
-            checkFiniteRoundTrip LarkDialect &&
             checkFiniteRoundTrip LayoutOp &&
             checkFiniteRoundTrip (Fin 5))
   bOk <- checkBitMaskAlgebra

@@ -1,9 +1,6 @@
-# typecomb — Implementation Specification v2.0
+# Typecomb 3 design notes and wire specification
 
-> **typecomb**: total, multi-tier typed parser combinators over a general context-free parsing engine, with symbolic Boolean derivative lexing, A\*+CPCT+ recovery, lossless Red-Green CSTs, and certified Lark serialization for `hadal` / OpenAI grammar-constrained decoding.
-> npm name `typecomb` is unclaimed as of 2026-12-08.
-
-Status: **ready to implement**. Every public type, every compile-time check, every engine tier, the evaluation and CST semantics, recovery, Lark serialization, `hadal` integration, and the acceptance gates are specified here. Where this document says "must", the test plan in §15 contains a test that enforces it.
+[Section 12](#12-byte-grammars-and-responses) defines the current byte grammar contract. Other sections preserve the parser design and research roadmap. Their sketches, target timings and proposed APIs are historical design goals. See [README](./README.md), [the TypeScript API](./src/index.ts) and [the Idris package](./idris/typecomb.ipkg) for the implemented surface.
 
 ---
 
@@ -20,7 +17,7 @@ Status: **ready to implement**. Every public type, every compile-time check, eve
 9. Evaluation semantics and lossless Red-Green CST
 10. Expected sets, labels, and enclosing error context
 11. Error recovery: A\* + CPCT+ over persistent GLL
-12. Lark serializer and `hadal` / OpenAI Responses API integration
+12. Byte grammars and Responses
 13. Complexity
 14. Module layout
 15. Milestones and test plan
@@ -46,23 +43,23 @@ The runtime is a **three-tier engine** over the same compiled tables:
 2. **Tier 2 (Batch Lookahead-Filtered Arena GLL):** General CFGs in batch `parse()` / `recognize()` run lookahead-filtered (`FIRST`-dispatched) GLL with Leo's optimization over flat `Int32Array` Structure-of-Arrays (SoA) arenas, generation-stamped scratchpads, and zero-`HeapNumber` Smi deduplication tables.
 3. **Tier 3 (Persistent Lockstep Streaming GLL):** `start()` / `feed()` / `finish()`, autocomplete, incremental prefix checkpoints, and A\*+CPCT+ error recovery run column-immutable persistent lockstep GLL with Leo's optimization. Every `ParseState` is an **immutable value**: feeding two different tokens to the same state yields two independent states without copying.
 
-Finally, `compile()` supports **certified Lark serialization (`toLark()`)** targeting `hadal` (local C++26 OpenAI Responses inference engine), OpenAI's `/v1/responses` custom-tool CFG endpoint, `llguidance`, and standard Lark — complete with exact precedence and `notFollowedBy` expansion, normalized regex translation, pre-flight budget verification, **three-theorem static lexical equivalence certification** ($L_{\text{typecomb}}(G) = L_{\text{hadal}}(G')$), and a **four-tier sound constrained-decoding extraction API** (zero-parse branded constrained text, zero-GLL native `JSON.parse` bypass for JSON-isomorphic combinators, zero-parse `hadal` Derivation Tape evaluation for arbitrary custom ASTs, and certified zero-SPPF single-pass decoding for hosted OpenAI APIs).
+Compiled entries export byte grammars for Hadal and hosted Lark for OpenAI. Typecomb retains semantic actions and evaluates the returned text locally.
 
 ### Guarantees
 
-| #   | Guarantee                                                                                                                                                                                                                                                     | Enforced by                                 |
-| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
-| G1  | Every non-cyclic CFG compiles; cyclic grammars are rejected with the offending cycle named (and trivially cyclic combinators like `many(opt(x))` are rejected by `tsc`).                                                                                      | §3.3, §5, T-TYPES, T-ANALYSIS               |
-| G2  | `parse`, `recognize`, `expected`, and `parseRecovering` terminate on every input, use O(1) JavaScript call-stack depth, and never throw (user callbacks excepted, §2.4).                                                                                      | §7, §10, §11, T-STACK, T-EXPECTED-CYCLE     |
-| G3  | Worst case O(n³) time and space for any non-cyclic CFG.                                                                                                                                                                                                       | §13, T-CUBIC                                |
-| G4  | O(n) time and space for the grammar classes listed in §13, including LL(1), precedence-annotated expressions, left-recursive lists, and right-recursive chains.                                                                                               | §7.1, §8, §13, T-LINEAR                     |
-| G5  | `ParseState` values are persistent: `s.feed(a)` and `s.feed(b)` never affect each other or `s`.                                                                                                                                                               | §7.3, T-PERSIST                             |
-| G6  | `expected()` is exact: it lists precisely the tokens (or labels) that can extend the input towards a complete parse, even under left recursion, precedence DAGs, and `notFollowedBy`.                                                                         | §5.2, §6, §10, T-EXPECTED, T-EXPECTED-CYCLE |
-| G7  | Results are deterministic: the same grammar and input always produce the same result, including ambiguity locations, resolver candidate order, recovery repairs, and Lark output.                                                                             | §7.5, §9.2, §11.3, §12, T-DETERMINISM       |
-| G8  | Leo's optimization is semantically invisible: full `ParseResult`s (including ambiguity rule, span, and callback order) with Leo enabled equal results with Leo disabled.                                                                                      | §8.3, T-LEO-EQUIV                           |
-| G9  | Fast paths are semantically invisible: Tier 1 (LL(1)/Pratt & Zippy) and Tier 2 (Arena + `FIRST` dispatch) produce bit-for-bit identical `ParseResult`s to unoptimized baseline Tier 3 GLL.                                                                    | §7.1–§7.2, T-FASTPATH-EQUIV                 |
-| G10 | Certified Lark equivalence & Derivation Tape soundness: when `toLark()` reports `certifiedExact: true`, the emitted Lark grammar accepts the exact same byte language as `typecomb`; `evalTape()` produces bit-for-bit identical `ParseResult`s to `parse()`. | §12.4–§12.6, T-LARK-EQUIV, T-TAPE-EQUIV     |
-| G11 | Lossless CST round-trip: concatenating the leaf bytes of any `CstNode` (including trivia, deleted error tokens, and invalid-byte runs) equals the original `Uint8Array` byte-for-byte.                                                                        | §9.5, T-CST-ROUNDTRIP                       |
+| #   | Guarantee                                                                                                                                                                                  | Enforced by                                 |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------- |
+| G1  | Every non-cyclic CFG compiles; cyclic grammars are rejected with the offending cycle named (and trivially cyclic combinators like `many(opt(x))` are rejected by `tsc`).                   | §3.3, §5, T-TYPES, T-ANALYSIS               |
+| G2  | `parse`, `recognize`, `expected`, and `parseRecovering` terminate on every input, use O(1) JavaScript call-stack depth, and never throw (user callbacks excepted, §2.4).                   | §7, §10, §11, T-STACK, T-EXPECTED-CYCLE     |
+| G3  | Worst case O(n³) time and space for any non-cyclic CFG.                                                                                                                                    | §13, T-CUBIC                                |
+| G4  | O(n) time and space for the grammar classes listed in §13, including LL(1), precedence-annotated expressions, left-recursive lists, and right-recursive chains.                            | §7.1, §8, §13, T-LINEAR                     |
+| G5  | `ParseState` values are persistent: `s.feed(a)` and `s.feed(b)` never affect each other or `s`.                                                                                            | §7.3, T-PERSIST                             |
+| G6  | `expected()` is exact: it lists precisely the tokens (or labels) that can extend the input towards a complete parse, even under left recursion, precedence DAGs, and `notFollowedBy`.      | §5.2, §6, §10, T-EXPECTED, T-EXPECTED-CYCLE |
+| G7  | Results are deterministic: the same grammar and input always produce the same result, including ambiguity locations, resolver candidate order, recovery repairs, and Lark output.          | §7.5, §9.2, §11.3, §12, T-DETERMINISM       |
+| G8  | Leo's optimization is semantically invisible: full `ParseResult`s (including ambiguity rule, span, and callback order) with Leo enabled equal results with Leo disabled.                   | §8.3, T-LEO-EQUIV                           |
+| G9  | Fast paths are semantically invisible: Tier 1 (LL(1)/Pratt & Zippy) and Tier 2 (Arena + `FIRST` dispatch) produce bit-for-bit identical `ParseResult`s to unoptimized baseline Tier 3 GLL. | §7.1–§7.2, T-FASTPATH-EQUIV                 |
+| G10 | The registered grammar constrains the byte language of an entry. Semantic evaluation stays local.                                                                                          | §12, T-TCB1                                 |
+| G11 | Lossless CST round-trip: concatenating the leaf bytes of any `CstNode` (including trivia, deleted error tokens, and invalid-byte runs) equals the original `Uint8Array` byte-for-byte.     | §9.5, T-CST-ROUNDTRIP                       |
 
 ---
 
@@ -88,7 +85,7 @@ These apply to every file in `src/`.
 
 ## 3. Public API
 
-Everything in §3.1–§3.7 and §12.1 is exported from `typecomb` (`src/index.ts`). The optional `hadal` / OpenAI Responses API adapter is exported from `typecomb/hadal` (`src/hadal/index.ts`). Nothing else is public.
+The current public exports are in `src/index.ts` and `src/hadal/index.ts`.
 
 ### 3.1 Input, spans, tokens, and trivia
 
@@ -709,16 +706,7 @@ export interface Compiled<K extends string, Rules, SK extends string = string> {
    */
   certifyDeterministic<N extends keyof Rules & string>(entry: N): DeterministicCompiled<K, Rules[N], SK> | null
   analyze(options?: AnalyzeOptions): readonly GrammarWarning<K>[]
-  /**
-   * Zero-parse, zero-lex derivation tape evaluator (§12.5–§12.6): replays a self-contained binary
-   * `"HDT1"` tape (`48`-byte header + post-order events + embedded UTF-8 bytes) directly into `Build` callbacks.
-   */
-  evalTape<N extends keyof Rules & string>(
-    entry: N,
-    tape: Uint8Array,
-    tapeMap: LarkTapeMap,
-  ): ParseResult<K, Rules[N]>
-  /** Certified Lark grammar serializer targeting `"openai-lark"` or `"hadal-lark"` (§12). */
+  /** Hosted Lark exporter (§12). */
   toLark<N extends keyof Rules & string>(entry: N, options?: LarkOptions): LarkResult<K, Rules[N]>
 }
 ```
@@ -876,7 +864,7 @@ export type RecoveryCstResult<K extends string, T, SK extends string = string> =
 export function describe(x: ParseError<string> | Ambiguity | Diagnostic<string>): string
 ```
 
-Recovery types are in §11.1. Lark and `hadal` types are in §12.1 and §12.5.
+Recovery types are in §11.1. See §12 for grammar transport.
 
 ### 3.8 Complete examples
 
@@ -939,9 +927,10 @@ const DetCalc = Calc.certifyDeterministic("expr")! // non-null: Calc is provably
 const res = DetCalc.parse(new TextEncoder().encode("-2^2 + f(1, 2)!"))
 // res is DeterministicParseResult (NO `Ambiguous` branch to handle!)
 
-// 2. Certified Lark grammar for hadal (`hadal-lark`) or OpenAI Responses API (`openai-lark`):
-const lark = Calc.toLark("expr", { dialect: "hadal-lark" })
-// lark.ok === true, lark.artifact.certifiedExact === true, precedence states expanded cleanly!
+// 2. Export a body grammar for Hadal or hosted Lark.
+const entry = Calc.entry("expr")
+const byteGrammar = entry.toByteGrammar()
+const lark = entry.toLark()
 ```
 
 #### Example B — Zero-GLL `hadal` Constrained Decoding via `json.*` + `typecomb/hadal`
@@ -1273,7 +1262,7 @@ When a grammar contains one or more `notFollowedBy(p, ...kinds)` nodes, `compile
      - On `Ref(R)`: split over each reachable synthesized `e = endForbid` of `(R, childPrec, curForbid)` (pruning any unreachable/unproductive `e`). After `Ref(R, e)`, `curForbid` becomes `e` (if `R` was non-empty, `e` already captures `R`'s own trailing restriction; if `R` derived `ε`, `R`'s `ε`-specialization passes `curForbid` through into `e`!).
   2. At branch end, the branch's synthesized `endForbid` is `curForbid | F`.
 - **Entry rules:** An entry rule `E` starts with `forbidFirst = 0n` and accepts the union of all productive `(E, 0, 0n, e)` (since EOF violates no token restriction).
-- **Cost:** When a grammar uses no `notFollowedBy`, `forbidFirst = endForbid = 0n` everywhere (zero state expansion). For dangling-else (`IfNoElse = seq("if", c, "then", s).notFollowedBy("else")`), `stmt` specializes into just **2 states** (`endForbid = ∅` and `endForbid = {else}`), automatically eliminating both shallow and arbitrarily nested dangling-else ambiguities, keeping **G6 (`expected()`) 100% exact**, and serializing **100% cleanly to `hadal` Lark**!
+- **Cost:** When a grammar uses no `notFollowedBy`, `forbidFirst = endForbid = 0n` everywhere (zero state expansion). For dangling-else (`IfNoElse = seq("if", c, "then", s).notFollowedBy("else")`), `stmt` specializes into just **2 states** (`endForbid = ∅` and `endForbid = {else}`).
 
 ### 6.5 Worked cases (all in `T-PREC`, `T-PREC-DAG`, `T-DANGLING-ELSE`, `T-PREC-PRATT`)
 
@@ -1848,335 +1837,48 @@ return diagnostics empty ? result : with diagnostics, mapping Parsed to Recovere
 
 ---
 
-## 12. Lark serializer and `hadal` / OpenAI Responses API integration
+## 12. Byte grammars and Responses
 
-### 12.1 Public API (`src/lark/`, `src/hadal/`)
+### 12.1 Contract
 
-```ts
-export type LarkDialect = "openai-lark" | "hadal-lark"
+The [total Idris exporter](./idris/src/Typecomb/Compile/ByteGrammar.idr) is the only TCB1 writer. Native Idris and the zero-import Wasm kernel share it. The host obtains `{ id, bytes }` from `entry.toByteGrammar()`. The ID is the 64 lowercase hexadecimal digits of SHA-256 over every byte, including the header. Equivalent languages may have different IDs. The transport conveys a body language. Actions, names, tokenizer IDs, framing and parser events remain local. TGS1 and TGC1 are private compiler formats.
 
-export interface LarkOptions {
-  /**
-   * Target engine dialect and pre-flight budgets. Default `"openai-lark"` — 100% compatible with
-   * upstream OpenAI `/v1/responses` (`syntax: "lark"`, plain UTF-8 `custom_tool_call.input`).
-   * `"hadal-lark"` emits identical Lark grammar syntax with `hadal`'s larger budgets (64 KiB / 1,000 defs),
-   * assumes `hadal`'s bounded lexer rollback (`rollbackFree = true`), and targets `hadal`'s binary-only
-   * `syntax: "hadal-lark"` self-contained `"HDT1"` response format.
-   */
-  readonly dialect?: LarkDialect
-  /** Override maximum serialized UTF-8 byte budget (defaults: hadal-lark 65536, openai-lark 20000). */
-  readonly maxBytes?: number
-  /** Override maximum total rules + terminals budget (default: hadal-lark 1000, openai-lark unlimited). */
-  readonly maxDefinitions?: number
-  /**
-   * How to handle adjacent token pairs that can glue under global maximal munch (§12.4):
-   * - `"auto-separate"` (default): automatically emit mandatory universal-separator skip (`WS+`) at gluing boundaries;
-   * - `"strict"`: fail with `TokenGluingUnavoidable` if any gluing boundary exists;
-   * - `"allow-unsafe"`: emit standard optional `%ignore` and set `certifiedExact = false` with warnings.
-   */
-  readonly gluingStrategy?: "auto-separate" | "strict" | "allow-unsafe"
-  /**
-   * How to handle 1-byte non-backtracking rollback hazards in `hadal` / `llguidance` (§12.4):
-   * - `"warn"` (default): emit grammar, set `certifiedExact = false`, attach `RollbackHazard` warning with BFS witness;
-   * - `"strict"`: fail with `RollbackHazardError`.
-   */
-  readonly rollbackStrategy?: "warn" | "strict"
-  /** Emit `%json { ... }` directly for `json.*` subrules when supported by the target dialect. Default true. */
-  readonly emitEmbeddedJson?: boolean
-  /**
-   * Compress rule names (`r0`, `r1`, ...) and inline single-use non-recursive rules to stay within
-   * OpenAI's ~20 KiB and `hadal-lark`'s 64 KiB / 1,000-definition limits. Default `"auto"`.
-   */
-  readonly compact?: boolean | "auto"
-}
+All integers below are unsigned 32-bit little-endian values. Tables are adjacent, with no alignment padding, extensions or trailing bytes.
 
-export interface LarkGuarantees {
-  /** True iff L_target(grammar) === L_typecomb(entry) is statically proved (all 3 theorems in §12.4 hold). */
-  readonly certifiedExact: boolean
-  /** True iff all precedence DAGs, nonAssoc, indexed exclusions, and notFollowedBy constraints are exactly encoded. */
-  readonly precedenceExact: boolean
-  /** True iff equal-length priority overlaps are exactly subtracted via `& ~(...)`. */
-  readonly priorityExact: boolean
-  /** True iff no token-gluing over-acceptance can occur under the emitted skip strategy. */
-  readonly gluingFree: boolean
-  /** True iff no 1-byte non-backtracking rollback under-acceptance hazard exists in `hadal`/`llguidance`. */
-  readonly rollbackFree: boolean
-  /** True iff `entry` is a pure `json.*` schema permitting Tier-0B native `JSON.parse` bypass (§12.5). */
-  readonly isJsonIsomorphic: boolean
-}
+| Field           | Size in bytes | Meaning                                                                      |
+| --------------- | ------------- | ---------------------------------------------------------------------------- |
+| Magic           | 4             | ASCII `TCB1`                                                                 |
+| Counts          | 16            | `N` nonterminals, `P` productions, `S` symbols, `B` byte sets, in that order |
+| Rule ends       | 4 × N         | Exclusive ends in the production table, strictly increasing, last equals P   |
+| Production ends | 4 × P         | Exclusive ends in the symbol table, nondecreasing, last equals S             |
+| Symbols         | 4 × S         | A nonterminal index, or bit 31 set and a byte set index in the low 31 bits   |
+| Byte sets       | 32 × B        | Byte x is included when bit (x mod 8) in octet floor(x / 8) is set           |
 
-export type LarkWarning<K extends string = string> =
-  | { readonly _tag: "GluingSeparatorInserted"; readonly left: K; readonly right: K; readonly witness: string }
-  | { readonly _tag: "UnsafeGluing"; readonly left: K; readonly right: K; readonly witness: string }
-  | { readonly _tag: "RollbackHazard"; readonly left: K; readonly right: K; readonly trapToken: K; readonly witness: string }
-  | { readonly _tag: "PotentialAmbiguity"; readonly rule: string }
-  | { readonly _tag: "BudgetHeadroomLow"; readonly metric: "bytes" | "definitions" | "regexBytes" | "dfaStates"; readonly used: number; readonly limit: number }
+All indexes start at zero. The start of each slice is the previous end or zero. An empty production accepts the empty string. Root nonterminal 0 starts the grammar. Every nonterminal must be productive and reachable, every byte set distinct, nonempty and used. Cycles that can traverse a derivation without consuming a byte are refused. Counts satisfy `1 ≤ N ≤ P ≤ 100000`, `P + S ≤ 400000` and `B ≤ 20000`. A malformed table, invalid reference or excessive grammar fails at registration.
 
-export type LarkProblem<K extends string = string> =
-  | { readonly _tag: "BudgetExceeded"; readonly metric: "bytes" | "definitions" | "regexBytes" | "lexemeStates" | "totalStates"; readonly used: number; readonly limit: number }
-  | { readonly _tag: "TokenGluingUnavoidable"; readonly left: K; readonly right: K; readonly witness: string; readonly reason: "no_skip_token" | "skip_not_universal" | "strict_mode" }
-  | { readonly _tag: "RollbackHazardError"; readonly left: K; readonly right: K; readonly trapToken: K; readonly witness: string }
-  | { readonly _tag: "UnsupportedOverlapToken"; readonly kind: K }
+### 12.2 Projection
 
-export interface LarkTapeMap {
-  /** Maps `hadal` tape `lexemeId` -> `typecomb` `KindId` (`-1` for ignored/skip lexemes). */
-  readonly lexemeToKind: Int32Array
-  /** Maps `hadal` tape `(ruleId, branchIdx)` -> `typecomb` `BranchId` (`-1` for synthetic EBNF helpers). */
-  readonly ruleBranchOffset: Int32Array
-  readonly branchMap: Int32Array
-}
+Typecomb specializes precedence and associativity before projecting. The exporter pairs grammar rules with entry and exit scanner states. At an accepting token boundary the DFA winner determines the token, including declaration-order priority. A putative boundary also leaves the previous scanner alive until no extension is possible. If any earlier scanner accepts a longer token the path is discarded. Thus `returnx` cannot split into a keyword and an identifier when one identifier takes the whole input. Conversely, `12.foo` can still split into a number, a dot and an identifier when extending the number through the dot never reaches a float.
 
-export interface LarkArtifact<K extends string, T> {
-  readonly _type?: () => T // phantom: binds artifact to the compiled rule's TypeScript type
-  readonly entry: string
-  readonly dialect: LarkDialect
-  readonly grammar: string
-  /** SHA-256 hex digest of `grammar` UTF-8 bytes; binds `hadal` Derivation Tapes cryptographically to this exact grammar. */
-  readonly sha256: string
-  /** Maps `hadal` Derivation Tape `(ruleId, branchIdx)` / `lexemeId` indices back to `typecomb` IR `BranchId` / `KindId`. */
-  readonly tapeMap: LarkTapeMap
-  readonly stats: {
-    readonly bytes: number
-    readonly rules: number
-    readonly terminals: number
-    readonly maxRegexBytes: number
-    readonly maxLexemeStates: number
-    readonly totalLexemeStates: number
-  }
-  readonly guarantees: LarkGuarantees
-  readonly warnings: readonly LarkWarning<K>[]
-  /** If `isJsonIsomorphic`, the exact RFC 8259 JSON Schema object (usable directly with OpenAI `text.format`). */
-  readonly jsonSchema?: Readonly<Record<string, unknown>>
-}
+Token guards survive skip tokens until the next visible token or end of input. If any guard is present or an accepting DFA state has outgoing transitions, a long production can combine many independent choices of scanner exit. Before forming the product, the exporter groups adjacent symbols into pairs from left to right, leaving an odd final symbol alone. Each pair becomes a call to a private rule. Pairing repeats until at most three groups remain. Each token stays together with its following skip call. With no guards or extendible matches, sequences stay flat.
 
-export type LarkResult<K extends string, T> =
-  | { readonly _tag: "Ok"; readonly artifact: LarkArtifact<K, T> }
-  | { readonly _tag: "Err"; readonly problems: readonly LarkProblem<K>[] }
-```
+Requests and continuations share productive completions, including recursive calls. The worklist explores alternatives depth first, in flattened branch order. Scanner closures precede byte transitions. DFA classes that reach the same state with the same surviving scanners share a single byte set, ordered by the first contributing class. Waiting continuations and already discovered exits are resumed newest first.
 
-### 12.2 Target dialect specification (100% OpenAI-upstream compatible across `hadal` and OpenAI)
+Compaction retains completed start alternatives whose guard permits end of input. Duplicate right-hand sides are eliminated per rule. Root alternatives follow the stored reverse discovery order of exits and of bodies per exit. Subsequent rules use first discovery order for their alternatives. Traverse reachable rules in a FIFO queue starting at the root. Within each production walk symbols left to right, assigning nonterminal and byte set indexes independently on first use and reusing existing indexes for equal keys.
 
-**Zero proprietary Lark syntax:** `"openai-lark"` (default) and `"hadal-lark"` emit the **exact same OpenAI-upstream / `llguidance` Lark grammar syntax** so every generated grammar works identically on OpenAI's hosted `/v1/responses` API AND on `hadal`. Only budget limits, rollback assumptions, and wire response format (`syntax: "lark"` plain UTF-8 vs `syntax: "hadal-lark"` binary-only `"HDT1"`) differ between `"openai-lark"` and `"hadal-lark"`:
+Unsupported layout, selection, explicit token overlap, reachable host JSON predicates, empty languages and exhausted product or grammar budgets fail export. Use JSON Schema for trusted schema-constrained output with value predicates. Hosted Lark has its own lexical guarantees and is produced independently by `entry.toLark()`.
 
-| Constraint                | OpenAI Upstream (`"openai-lark"`)                                                                         | Upgraded `hadal` (`"hadal-lark"`, §12.6)                                                                                            | Serializer Enforcement                                                                                                           |
-| ------------------------- | --------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| Entry rule                | Literal lowercase `start` required                                                                        | Same                                                                                                                                | Always emit `start: r_<entry>`.                                                                                                  |
-| Identifier case           | Zero `[a-z]` after leading `_` → **Terminal**; ≥ 1 `[a-z]` → **Rule**. Leading `_` + digit/dash invalid.  | Same                                                                                                                                | Mangle terminals to `T_<UPPER>`; rules to `r_<lower>`.                                                                           |
-| Size bounds               | `~20,000` bytes soft cap                                                                                  | `lark_bytes <= 65,536`, `rules + terminals <= 1,000`, `regex_bytes <= 16,384`, `lexeme_states <= 10,000`, `total_states <= 120,000` | Checked pre-flight before returning `Ok`.                                                                                        |
-| Terminal `&` / `~`        | Supported in terminals & `%ignore` (`~` raw-byte complement → always intersect with valid-UTF-8 base)     | Same                                                                                                                                | Always emit `BASE & ~(EXCL)` with valid-UTF-8 `BASE`.                                                                            |
-| Terminal `.priority`      | Refused                                                                                                   | Refused                                                                                                                             | Exact `& ~(...)` priority subtraction (§12.4) in both!                                                                           |
-| Portable regexes          | Normalized `CharClass` rewrites (`\D`/`\W`/`\s`/`\S`/`\0`/`[\b]`/`\p{...}`/ASCII-folded `i`, escaped `/`) | Accepts identical portable regexes cleanly                                                                                          | Always emits portable normalized `CharClass`es (§12.3) so output works identically on BOTH OpenAI upstream and `hadal`!          |
-| Right recursion (Leo)     | Upstream Earley (`max_row_items` bounded)                                                                 | **Native Leo optimization** in `hadal/src/grammar/parser.cc` (§12.6)                                                                | Always emits `many`/`sepBy` as inline Lark `*`/`+` (left-recursive in both!).                                                    |
-| Lexer rollback (`12.foo`) | 1-byte non-backtracking greedy lexer (`RollbackHazard` possible)                                          | **Bounded last-accept rollback** in `hadal/src/grammar/parser.cc` (§12.6)                                                           | Under `"hadal-lark"`, `rollbackFree = true`; under `"openai-lark"`, Theorem 3 checks and emits exact BFS witness!                |
-| Wire format / Tape        | `syntax: "lark"` → plain UTF-8 `custom_tool_call.input` (Tier 0A / Tier 1 `decodeTrusted`)                | **`syntax: "hadal-lark"` → self-contained base64 `"HDT1"` binary tape directly in `custom_tool_call.input`** (zero custom headers!) | `decodeFromTape()` requires `"hadal-lark"` binary `"HDT1"`; `decodeConstrainedText()`/`decodeTrusted()` require `"openai-lark"`. |
+### 12.3 Registration and decoding
 
-### 12.3 Five-stage sound compilation pipeline (`src/lark/emit.ts`)
+1. `prepareTool(entry, name, description?)` retains the entry and its host actions. Keep that prepared object for the request lifetime.
+2. `registerTool(baseUrl, prepared)` sends the exact bytes to `POST /v1/grammars` with `Content-Type: application/octet-stream`. It checks the returned `{"id":"…"}` against the prepared ID. Re-register explicitly after eviction or server restart.
+3. Use the returned custom tool in `POST /v1/responses`. Its format is `{ type: "grammar", syntax: "typecomb", definition: id }`. Hadal combines the registered body with its own UTF-8 and conversation framing constraints.
+4. Each completed `custom_tool_call.input` holds the original UTF-8 text. `decodeCalls(response, prepared, callId?)` verifies completion, the echoed tool binding and unique call IDs, then parses selected text with the retained entry. Success includes each call ID, input and typed value in response order. Refusals, incomplete calls, ambiguous parses and malformed bindings are failures. No generation request is retried automatically.
+5. For streaming, `decodeCallStream(events, prepared, callId?)` accepts a synchronous or asynchronous iterable of decoded response events. The decoder checks sequence numbers, item IDs, deltas, closing text and completed response against one another before local evaluation.
 
-1. **Stage 1 — Reachable Finite-State Expansion (`(rule, precState, forbidFirst, endForbid)` → Lark Rules):**
-   - Traverse reachable compiled states starting from `(entry, 0)` (pruning unreachable rules/states).
-   - Emit one named Lark rule per reachable `(userRule, state)` (e.g., `r_expr`, `r_expr__s1`), containing ONLY `admitted[rule][state]` branches with corner/exclusion `Ref` targets rewritten to their exact transitioned rule name!
-   - **Result:** 100% exact encoding of left/right associativity, deep conflicts, precedence DAGs, asymmetric ternary, indexed `forbid` exclusions, `nonAssoc`, `noUnary`, and `notFollowedBy` (`precedenceExact = true`).
-2. **Stage 2 — Compact EBNF Reconstruction (staying under 1,000 rules / 64 KiB / 20 KiB and avoiding `hadal` non-Leo row blowup):**
-   - Reconstruct inline Lark EBNF from each branch's retained combinator structure (`sourceNode`) rather than emitting lowered hidden `RuleIR` nodes as separate named rules:
-     - `Opt(x)` → `(x)?`
-     - `Many(x, 0)` → `(x)*`
-     - `Many(x, 1)` → `(x)+`
-     - `SepBy(i, s, 1)` → `i (s i)*`
-     - `SepBy(i, s, 0)` → `(i (s i)*)?`
-     - Non-recursive single-use hidden `Seq`/`Alt` → inline `(...)`.
-   - Convert pure constant-string tokens (single exact UTF-8 string with no overlap subtraction needed, or after verifying disjointness) into quoted string literals `"..."` — maximizing `hadal`'s **`Matcher::forced_chain` Grammar Jump-Forward** (multi-token speculative forcing at zero forward passes)!
-   - Deduplicate structurally identical expanded `(rule, state)` bodies (minimizing total rules). When `compact` is enabled (or when raw output exceeds 80% of `maxBytes`/`maxDefinitions`), alpha-rename internal nonterminals to short identifiers `r0`, `r1`, …
-3. **Stage 3 — Normalized `CharClass` Regex Emission (NEVER raw `RegExp.source`!):**
-   - Walk `typecomb`'s normalized `RegexAst` / `CharClass` range lists directly, rewriting every code-verified `hadal` divergence automatically:
-     - **`\D` and `\W`:** NEVER emit `\D`/`\W` (`hadal` treats them as ASCII-only!). Always emit `[^0-9]` / `[^0-9A-Za-z_]`.
-     - **`\s` and `\S`:** NEVER emit `\s`/`\S` (`hadal` omits `U+FEFF` from `\s` and excludes `U+0085` from `\S`!). Always emit explicit ECMAScript scalar ranges `[\t-\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]` and `[^...]`.
-     - **`\0` and `[\b]`:** Always emit `\x00` and `[\x08]` (`hadal` rejects `\0` as a backreference and `[\b]` as a bad escape).
-     - **`\p{...}` / `\P{...}`:** Expand from `unicode-tables.ts` into explicit scalar ranges `[...]` (sharing repeated large classes via a single named helper terminal `U_ID_START: /.../` to respect `regex_bytes = 16,384`!).
-     - **`asciiCaseInsensitive: true`:** Fold ASCII letters directly into `[aA]` ranges in `CharClass` — **NEVER emit `/.../i` or `"..."i`**, avoiding `hadal`'s `Fault::UnicodeCase` on any char ≥ `0x80`!
-     - **Escaping:** Inside `/.../`, escape every `/` (including inside `[...]`) as `\/` and `\n` as `\n`. Inside `[...]`, always escape `\`, `]`, `[`, `-`, `^`, `&`, `~`, `/` (prevents `hadal`'s `Fault::ClassSyntax` on `&&`, `--`, `~~`, unescaped `[`, or leading `]`). Strip leading zeros in `\u{...}` so hex length ≤ 6. Never emit `{,m}` inside regexes (always `{0,m}`).
-     - **Dot `.` with `s` flag:** Emit `(?s:.)` (or wrap `/.../s`).
-4. **Stage 4 — Static Lexical Equivalence Certification & Anti-Gluing Rewrite (§12.4).**
-5. **Stage 5 — Pre-Flight Budget Verification:**
-   - Measure exact UTF-8 byte length, rule + terminal count, max `/.../` byte length, and exact DFA state counts (already known from `ExprStore`!). Fail deterministically with `BudgetExceeded` if any target engine limit is breached — never wait for a 400 `lark_too_large` or `automaton_too_large` from `hadal` at runtime!
+### 12.4 Interoperability
 
-### 12.4 Three-theorem static lexical equivalence certification ($L_{\text{typecomb}}(G) = L_{\text{hadal}}(G')$)
-
-Because `typecomb` runs a **global maximal-munch lexer with declaration-order priority** (§3.2) whereas `hadal` / `llguidance` runs a **context-sensitive 1-byte non-backtracking Earley lexer without `.priority`** (`hadal/src/grammar/lexer.cc`, `parser.cc`), naive Lark emission silently diverges in both directions. Using `typecomb`'s symbolic Boolean derivative `ExprStore` (§3.2), `toLark()` runs **three decidable regular-language emptiness proofs**:
-
-#### Theorem 1 — Exact-Match Priority Disjointness (`priorityExact`)
-
-Let $T_0, \dots, T_{m-1}$ be all declared tokens (parse + skip) in declaration order. For each token $T_i$, test $L(T_j) \cap L(T_i) \neq \emptyset$ for all $j < i$ via `isEmpty(and(E_j, E_i))`.
-
-- Emit $T_i$'s priority-disjoint language using **only** the intersecting higher-priority tokens $j < i$:
-  ```lark
-  T_IF: "if"
-  T_IDENT: /[a-z]+/ & ~(T_IF)
-  ```
-- Apply the identical subtraction to skip tokens overlapping higher-priority parse tokens.
-- Because the left operand of `&` is always a valid-UTF-8 base regex, `hadal`'s raw-byte `~(...)` is safely intersected back to valid UTF-8.
-- **Guarantee:** All terminal languages $L'_i$ are pairwise disjoint ($L'_i \cap L'_j = \emptyset$), completely eliminating equal-length priority divergence and context-sensitive keyword leakage (`"if if"`). (Schrödinger `overlap: true` tokens that actually participate in an overlap report `UnsupportedOverlapToken` unless both languages are explicitly modeled.)
-
-#### Theorem 2 — Token-Gluing Freedom & Universal-Separator Auto-Fix (`gluingFree`)
-
-Let $L_{\text{all}} = \bigsqcup_i L'_i$. For each token $A$, compute its non-empty global extension suffixes directly from `TokenSet`'s combined DFA:
-$$R_A = (L'_A \backslash L_{\text{all}}) \setminus \{\varepsilon\} = \{ x \in \Sigma^+ \mid \exists u \in L'_A.\; ux \in L_{\text{all}} \}$$
-Compute the grammar adjacency relation $\text{Adj}(G) \subseteq T \times T$ of all token pairs $(A, B)$ that can appear consecutively in the expanded CFG (`LAST_TOKENS(X) × FIRST_TOKENS(Y)`). A pair $(A, B)$ is a **gluing pair** iff:
-$$\big(R_A \cap \text{Pref}(L'_B) \neq \emptyset\big) \;\lor\; \big(\text{Pref}^+(R_A) \cap L'_B \neq \emptyset\big)$$
-(Computed by product-DFA reachability in $< 1\text{ ms}$; when non-empty, BFS yields the shortest concrete gluing witness, e.g. `Return + Ident -> "returnx"`, `Plus + Plus -> "++"`.)
-
-- **Case 1 (No gluing pairs in $\text{Adj}(G)$):** Emit standard `%ignore ...`. `gluingFree = true`!
-- **Case 2 (Gluing pairs exist, `gluingStrategy: "auto-separate"`):** Check whether a skip token $S_{\text{sep}}$ satisfies the **Universal Separator Theorem** (Bhat, Dandu, Park & D'Antoni, CPP 2027, arXiv:2611.38514): for every gluing pair $(A, B)$, neither $(A, S_{\text{sep}})$ nor $(S_{\text{sep}}, B)$ is a gluing pair.
-  - Omit `%ignore` and instead emit explicit `ws_opt: WS*` between non-gluing symbols (and around `start`) and **mandatory `ws_req: WS+`** between gluing adjacent symbols!
-  - **Guarantee:** `hadal` can NEVER generate `"returnx"` or `"++"` across a gluing boundary → $L_{\text{hadal}}(G') \subseteq L_{\text{typecomb}}(G)$ is **formally guaranteed** (`gluingFree = true`)!
-- **Case 3 (No skip token, or skip token itself glues):** Fail with `TokenGluingUnavoidable` (under `"auto-separate"`/`"strict"`) or emit with `gluingFree = false` + `UnsafeGluing` warning (under `"allow-unsafe"`).
-
-#### Theorem 3 — 1-Byte Non-Backtracking Rollback Freedom (`rollbackFree`)
-
-Because `hadal/src/grammar/parser.cc:114-126` does NOT roll back when a longer active prefix hits `dead_lexer` from a non-accepting state (e.g., `Num: /[0-9]+/`, `Float: /[0-9]+\.[0-9]+/`, `Dot: /\./`, `Ident: /[a-z]+/` on `"12.foo"`), check for every Earley expected set $E$ (over-approximated per reachable `(rule, state)` / LR(0) item set) and adjacent $(A, B)$ with $A \in E$:
-
-- Does any accepting state $q$ of $A$ have a transition on any byte $c \in \text{FirstByte}(L'_B)$ to a **non-accepting live state** $q' = \delta_E(q, c)$?
-- If **NO** for all reachable contexts: `hadal`'s 1-byte greedy lexer never traps on a dead prefix → $L_{\text{typecomb}}(G) \subseteq L_{\text{hadal}}(G')$ is **formally guaranteed** (`rollbackFree = true`)!
-- If **YES**: BFS produces the exact minimal trap witness (e.g., `12.foo`, `trapToken: "Float"`), emitting `RollbackHazard` (or `RollbackHazardError` under `rollbackStrategy: "strict"`).
-
-**Master Certification Theorem (G10):**
-$$\text{precedenceExact} \land \text{priorityExact} \land \text{gluingFree} \land \text{rollbackFree} \implies \text{certifiedExact} = \text{true} \implies L_{\text{hadal}}(G') = L_{\text{typecomb}}(G)$$
-
-### 12.5 Four-tier sound constrained-decoding extraction & parser bypass (`src/hadal/index.ts`)
-
-When calling `hadal` or OpenAI's `POST /v1/responses`, the API returns a raw UTF-8 string (`custom_tool_call.input` or `output_text`). Blindly casting `raw as T` is unsound for **four reasons**:
-
-1. **Truncation:** `status: "incomplete"` (`max_output_tokens`) returns only a grammar _prefix_, never a complete parse.
-2. **Representation mismatch:** A JS runtime cannot cast `"-2^2 + f(1, 2)!"` into `{ tag: "bin", ... }` without constructing the AST objects.
-3. **Unverified lexer/precedence drift:** Unless `LarkArtifact.guarantees.certifiedExact` holds, `hadal` could produce a string `typecomb` rejects.
-4. **Ambiguity:** `hadal` accepts strings with ≥ 2 derivations, whereas `typecomb` rejects unresolved ambiguity.
-
-`typecomb/hadal` solves this with **four honest, sound extraction tiers** (spanning both co-designed `hadal` and hosted OpenAI APIs):
-
-```ts
-/** Minimal structural view of an OpenAI / hadal Responses API reply (zero dependency on the openai SDK). */
-export interface HadalResponseLike {
-  readonly status: "completed" | "incomplete" | "failed" | "in_progress"
-  readonly incomplete_details?: { readonly reason?: string | null } | null
-  readonly output: readonly (
-    | { readonly type: "custom_tool_call"; readonly call_id: string; readonly name: string; readonly input: string }
-    | { readonly type: "message"; readonly content: readonly { readonly type: string; readonly text?: string }[] }
-    | { readonly type: string }
-  )[]
-}
-
-/** Branded zero-copy UTF-8 text statically witnessed as belonging to L(entry). */
-export type ConstrainedText<Entry extends string = string> = string & {
-  readonly __typecomb_constrained: Entry
-}
-
-export type DecodeError<K extends string> =
-  | { readonly _tag: "IncompleteResponse"; readonly reason: string; readonly rawText: string }
-  | { readonly _tag: "FailedResponse" }
-  | { readonly _tag: "MissingOutput"; readonly toolName?: string }
-  | { readonly _tag: "WrongDialect"; readonly expected: LarkDialect; readonly actual: LarkDialect }
-  | { readonly _tag: "UncertifiedGrammar"; readonly guarantees: LarkGuarantees }
-  | { readonly _tag: "InvalidJsonPayload"; readonly message: string }
-  | { readonly _tag: "InvalidTape"; readonly reason: "bad_magic" | "truncated" | "sha256_mismatch" }
-  | { readonly _tag: "ParseFailed"; readonly result: ParseResult<K, never> }
-
-export type DecodeResult<K extends string, T> =
-  | { readonly _tag: "Ok"; readonly value: T; readonly tier: "zero-parse-text" | "zero-parse-json" | "zero-parse-tape" | "fast-ll1-pratt" | "gll" }
-  | { readonly _tag: "Err"; readonly error: DecodeError<K> }
-
-/** Builds an OpenAI (`syntax: "lark"`) or `hadal` (`syntax: "hadal-lark"`) `POST /v1/responses` custom tool. */
-export function toCustomTool<K extends string, T>(
-  name: string,
-  description: string,
-  artifact: LarkArtifact<K, T>,
-): {
-  readonly type: "custom"
-  readonly name: string
-  readonly description: string
-  readonly format: { readonly type: "grammar"; readonly syntax: "lark" | "hadal-lark"; readonly definition: string }
-}
-
-/** Builds an OpenAI / hadal `text.format` (`json_schema`) payload directly from a `JsonParser<T>`. */
-export function toJsonSchemaFormat<T>(
-  name: string,
-  schema: JsonParser<T>,
-): {
-  readonly type: "json_schema"
-  readonly name: string
-  readonly strict: true
-  readonly schema: Readonly<Record<string, unknown>>
-}
-
-/**
- * TIER 0A — ZERO-PARSE BRANDED EXTRACTION (O(1) CPU, zero lexing, zero parsing):
- * For syntax-validated string outputs (SQL, Python, DSL commands) where the caller needs valid text
- * rather than a JS AST. Verifies `response.status === "completed"` and `artifact.guarantees.certifiedExact`,
- * then brands `custom_tool_call.input` as `ConstrainedText<Entry>` with ZERO parsing CPU cost.
- */
-export function decodeConstrainedText<K extends string, T>(
-  artifact: LarkArtifact<K, T>,
-  toolName: string,
-  response: HadalResponseLike,
-): DecodeResult<K, ConstrainedText<string>>
-
-/**
- * TIER 0B — ZERO-GLL NATIVE `JSON.parse` BYPASS (zero typecomb lexing, zero GLL, zero Zod/schema walk):
- * For `json.*` schemas enforced by `hadal`'s `text.format: json_schema`, function tool schema, or Lark `%json`.
- * Verifies `response.status === "completed"`, runs V8's native C++ `JSON.parse(raw)`, and recovers `T`
- * inside `src/internal/erased.ts` (Rule 2) with zero post-parse schema validation overhead!
- */
-export function decodeJsonTrusted<T>(
-  schema: JsonParser<T>,
-  response: HadalResponseLike,
-  options?: { readonly toolName?: string },
-): DecodeResult<never, T>
-
-/**
- * TIER 0C — ZERO-PARSE BINARY `"HDT1"` DERIVATION TAPE EXTRACTION (for `"hadal-lark"`, ANY AST!):
- * Consumes the self-contained base64 `"HDT1"` binary tape emitted directly in `custom_tool_call.input` by
- * `hadal` when `syntax: "hadal-lark"` is requested (§12.6; zero custom HTTP headers).
- * Verifies `response.status === "completed"`, `artifact.dialect === "hadal-lark"`, `"HDT1"` magic, exact byte length,
- * and cryptographic `tape.sha256 === artifact.sha256`:
- * - If unambiguous: runs `compiled.evalTape()` — a single linear `for`-loop invoking `Build` callbacks directly!
- * - If `tape.ambiguous` (grammar has user resolvers): parses the embedded UTF-8 source bytes from the binary tape.
- */
-export function decodeFromTape<K extends string, Rules, N extends keyof Rules & string>(
-  compiled: Compiled<K, Rules>,
-  artifact: LarkArtifact<K, Rules[N]>,
-  toolName: string,
-  response: HadalResponseLike,
-): DecodeResult<K, Rules[N]>
-
-/**
- * TIER 1 — CERTIFIED ZERO-SPPF FAST-PATH DECODING (for hosted OpenAI or non-tape callers):
- * Verifies `response.status === "completed"`, encodes `custom_tool_call.input` to UTF-8 bytes, and runs
- * `compiled.parse(artifact.entry, bytes)` — hitting Tier 1's zero-GSS, zero-SPPF flat `Int32Array` LL(1)/Pratt
- * decoder (~10–50 µs on typical LLM outputs) when deterministic, or Tier 2 Arena GLL otherwise.
- */
-export function decodeTrusted<K extends string, Rules, N extends keyof Rules & string>(
-  compiled: Compiled<K, Rules>,
-  artifact: LarkArtifact<K, Rules[N]>,
-  toolName: string,
-  response: HadalResponseLike,
-): DecodeResult<K, Rules[N]>
-```
-
-> **Design Note — Reasoning Separation (CRANE, ICML 2025; Tam et al., EMNLP 2024):** Always attach Lark grammars via `toCustomTool()` (custom tool calling) rather than constraining freeform assistant prose, so `hadal`'s `Qwen4-35B-A3B` reasoning block (`reasoning.effort`) remains completely unconstrained and avoids format-induced reasoning degradation!
-
-### 12.6 `hadal` C++26 hard-cutover co-design specification
-
-Because we control both `typecomb` and `hadal`, four surgical hard-cutover upgrades in `hadal` (all adhering strictly to `hadal/AGENTS.md`: C++26 modules, `-fno-exceptions`, `-fno-rtti`, `core::Result`, `-Werror`, zero default arguments, 0-cost unconstrained fast path) eliminate every dialect workaround and enable true zero-parse AST materialization:
-
-1. **Post-EOS Derivation Tape (`hadal/src/grammar/{builder.cc, compiled.cc, parser.cc, matcher.cc}` + `src/openai/`):**
-   - **Zero decode-time cost:** `parser.cc` already keeps every committed `Row` in `rows_` until request completion. Add only `std::uint32_t byte_offset` to `Row` (4 bytes/row) and preserve rule/branch metadata on `CompiledGrammar` for named Lark rules (and `sha256` of the submitted Lark definition).
-   - **Once at EOS (exclusively for `syntax: "hadal-lark"`):** Run Scott (2008)'s backward trace over `rows_` in C++26 (~10 µs) to verify uniqueness (`ambiguous` bit) and serialize the self-contained flat little-endian binary tape `"HDT1" | flags:u32 | sha256:32B | event_count:u32 | text_byte_len:u32 | (tag_and_id:u32, aux:u32, startByte:u32, endByte:u32)* | utf8_source_bytes` as base64 directly into `custom_tool_call.input` (zero custom HTTP headers!). Standard `syntax: "lark"` stays 100% verbatim OpenAI upstream plain UTF-8.
-   - **In `typecomb` (`src/eval/tape.ts`):** `compiled.evalTape(entry, tape, tapeMap)` validates the 48-byte header, slices the embedded UTF-8 source bytes from the tail, and walks the post-order events in one flat loop pushing `Token` views (`TOK`) and applying `Build` (`REDUCE`) onto a value stack, returning `{ _tag: "Parsed", value, span }` with **zero lexing and zero parsing**.
-2. **Leo's Right-Recursion Optimization in `hadal/src/grammar/parser.cc` (~100 LOC C++26):**
-   - Add deterministic transitive Leo items (`LeoItem` table per row for single-waiter right-final completions) so arbitrary right-recursive Lark rules stay $O(1)$ items/row instead of $O(n)$, eliminating `MatchFault::RowTooLarge` (`max_row_items = 65,536`) and accelerating constrained decoding.
-3. **Bounded Last-Accept Lexer Rollback in `hadal/src/grammar/parser.cc`:**
-   - Track the last greedy-accepting `(lexer_state, byte_offset, units)` within the current lexeme inside `Position`; when `lexer_.step(from, byte) == dead_lexer` from a non-accepting state, roll back to `last_accept` and replay the buffered lexeme tail bytes (bounded by `max_rollback_bytes`, default 64). Eliminates `RollbackHazard` under-acceptance (`12.foo` under `Num`/`Float`/`Dot`/`Ident`) directly in `hadal`!
-4. **Headless `hadal` Grammar Oracle Binary for CI (`T-LARK-EQUIV` & `T-TAPE-EQUIV`):**
-   - Expose a tiny `engine_oracle_grammar` (`hadal-grammar-oracle`) test binary (built by `hadal`'s existing CMake `engine_grammar` target!) that accepts a Lark grammar + input bytes and outputs compile result, accept/reject, and the binary `"HDT1"` Derivation Tape — letting `typecomb`'s Vitest suite run thousands of differential property tests directly against `hadal`'s live C++26 compiler!
-   - _(Note: `hadal`'s existing regex dialect in `src/regex/syntax.cc` stays strictly compatible with the Rust/ECMA common subset tested by `hadal`'s 66 existing grammar tests, while `typecomb`'s `toLark()` emits portable normalized `CharClass`es accepted identically by BOTH `hadal` AND OpenAI upstream!)_
+The native and Wasm tests compare their export to [one fixture](./test/fixtures/expr.tcb1). For paired acceptance and legal-next-byte tests, build the Hadal `engine_oracle_grammar` target, then run `HADAL_GRAMMAR_ORACLE=/absolute/path/to/engine_oracle_grammar pnpm check`. Each newline-delimited oracle request contains `typecomb_hex` and an array of `inputs`. The result carries compilation status, the grammar digest, and acceptance plus legal next bytes for each prefix. In this test protocol only, 256 denotes end of input.
 
 ---
 
@@ -2201,7 +1903,6 @@ Let $n$ be the number of tokens, $L$ the input length in bytes, and $|G|$ the gr
 | `toLark()` compilation + 3-theorem lexical certification  | $O(                                                        | G                                              | \cdot | S               | +   | Q_{\text{DFA}} | ^2)$ | $O( | G   | \cdot | S   | )$  |
 | Tier 0A `decodeConstrainedText()`                         | $O(1)$                                                     | $O(1)$                                         |
 | Tier 0B `decodeJsonTrusted()`                             | native V8 `JSON.parse` ($O(L)$ C++)                        | AST only                                       |
-| Tier 0C `evalTape()` / `decodeFromTape()`                 | $O(\text{tape events})$, zero lexing & zero parsing        | $O(\text{depth})$ value stack + AST            |
 
 **Classes in the $O(n)$ row,** each enforced by `T-LINEAR` (via operation-count ratios `count(2n) / count(n) <= 2.1`):
 
@@ -2271,13 +1972,13 @@ typecomb/
       evaluate.ts         §9.3 iterative two-phase evaluation, outside-in/inside-out Leo unfolding, Arena eval
       ambiguity.ts        §8.3.2–§8.3.3 canonical alt sorting + local spine-trie reconstruction
       cst.ts              §9.5 opt-in lossless Red-Green CST evaluator
-      tape.ts             §12.6 zero-parse `hadal` Derivation Tape evaluator (`evalTape`)
+      events.ts           Checked local parser events and semantic action evaluation
     recover/
       eof.ts              §11.2 zero-search exact EOF completion
       recover.ts          §11.3 bucketed A* + CPCT+ forward ranking + FOLLOW/bracket sync fallback
     lark/
       types.ts            §12.1 LarkOptions, LarkArtifact, LarkResult, LarkProblem, LarkWarning
-      regex-emit.ts       §12.3 Stage 3 normalized CharClass → hadal/llguidance regex emitter
+      regex-emit.ts       Hosted Lark regex emission
       lex-equiv.ts        §12.4 3-theorem lexical equivalence certifier (& ~ subtraction, gluing + WS+, rollback)
       emit.ts             §12.3 Stages 1, 2, 4, 5 state expansion, compact EBNF reconstruction, budgets
     hadal/
@@ -2287,7 +1988,7 @@ typecomb/
       earley.ts           oracle: naive Earley recognizer + derivation counter over the IR
       pratt.ts            oracle: Pratt parser for operator tables
       js-regex-lexer.ts   oracle: maximal munch with JS sticky RegExps over decoded text
-      hadal-oracle.ts     optional integration runner invoking local `hadal` binary / `llguidance` for T-LARK-EQUIV
+      byte-grammar.test.ts  Paired Hadal oracle tests
     gen/
       grammars.ts         fast-check arbitraries: small random grammars, operator DAGs, gluing token sets
       inputs.ts           random and sampled token/byte strings
@@ -2308,19 +2009,19 @@ Toolchain: TypeScript ≥ 5.6, Node ≥ 20, vitest, fast-check, typescript-eslin
 
 Each milestone ends with its suites green and zero lint/type errors.
 
-| M   | Scope                                                                                                                                                                                                                                                                                                                   | Exit criteria                                                                                   |
-| --- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| M0  | Scaffold: package (`typecomb` + `typecomb/hadal`), tsconfig, lint rules (cast quarantine), CI                                                                                                                                                                                                                           | `npm test` and `npm run lint` pass                                                              |
-| M1  | `span`, regex parser + `CharClass`, UTF-8 ranges, symbolic Boolean derivative `ExprStore`, minterm DFA, Hopcroft, `repsFree`, `rx.*`, `overlap`, trivia, `relex`, Unicode 17.0 tables, `TokenLog`                                                                                                                       | T-LEX, T-LEX-BOOL, T-LEX-ORACLE, T-LEX-LINEAR, T-RELEX, T-TOKENLOG                              |
-| M2  | Combinators (3-valued `Nullability`, `label`, `hide`, `notFollowedBy`, `select`, `json.*`), `define`, lowering, IR optimization pass, analysis (cycles, productivity, Knuth repair tables)                                                                                                                              | T-TYPES, T-LOWER, T-OPT-EQUIV, T-ANALYSIS                                                       |
-| M3  | Tier 3 Persistent Streaming GLL (recognize mode, Schrödinger `feed`, deferred Tok dispatch, cycle-safe `expected()`)                                                                                                                                                                                                    | T-ORACLE-RECOGNIZE, T-PERSIST, T-EXPECTED, T-EXPECTED-CYCLE, T-STACK (recognize)                |
-| M4  | SPPF (inline first alt), two-phase iterative evaluation, canonical alt sorting, spans, resolvers, ambiguity, lossless Red-Green CST                                                                                                                                                                                     | T-ORACLE-COUNT, T-EVAL, T-AMBIG, T-SPANS, T-DETERMINISM, T-CUBIC, T-CST-ROUNDTRIP               |
-| M5  | Leo + spine-trie reconstruction + `minSuffixCost`                                                                                                                                                                                                                                                                       | T-LINEAR, T-LEO-EQUIV (incl. Bug 1–3 regression cases)                                          |
-| M6  | Precedence DAGs, indexed exclusions (`forbid`), operator cliques, asymmetric operators, compile-time `notFollowedBy` specialization                                                                                                                                                                                     | T-PREC, T-PREC-DAG, T-DANGLING-ELSE, T-PREC-PRATT, T-PREC-ERRORS                                |
-| M7  | Tier 1 (`LL1_CLEAN` / `PRATT_CLEAN` flat stack + Zippy zipper), Tier 2 (Batch `FIRST`-dispatched Arena GLL + Smi `seen`), `certifyDeterministic`, AmbiDexter+SinBAD `analyze({ checkAmbiguity })`                                                                                                                       | T-FASTPATH-EQUIV, T-CERTIFY, T-AMBIG-ANALYZE, T-LINEAR (all tiers)                              |
-| M8  | Enclosing `ErrorContext`, `display`, `hide`, `diagnose`, zero-search EOF completion, A\*+CPCT+ error recovery, `IncrementalSession`, `describe`                                                                                                                                                                         | T-LABELS, T-CONTEXT, T-RECOVER, T-RECOVER-WIDE, T-RECOVER-EOF, T-INCREMENTAL                    |
-| M9  | Certified Lark serializer (`toLark`, normalized regex emission, 3-theorem lexical equivalence + `WS+` anti-gluing, pre-flight budgets), `evalTape`, `typecomb/hadal` (Tier 0A/0B/0C/1), and `hadal` C++26 hard-cutover co-design (Leo, rollback, Unicode 17.0 parity, post-EOS Derivation Tape, `hadal-grammar-oracle`) | T-LARK-SYNTAX, T-LARK-REGEX, T-LARK-EQUIV, T-TAPE-EQUIV, T-LARK-BUDGETS, T-JSON-BYPASS, T-HADAL |
-| M10 | Docs, examples, benchmarks (Tier 1 vs Tier 2 vs Tier 3, Reps-free vs Reps), API review                                                                                                                                                                                                                                  | README examples compile and pass in CI                                                          |
+| M   | Scope                                                                                                                                                                                             | Exit criteria                                                                     |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| M0  | Scaffold: package (`typecomb` + `typecomb/hadal`), tsconfig, lint rules (cast quarantine), CI                                                                                                     | `npm test` and `npm run lint` pass                                                |
+| M1  | `span`, regex parser + `CharClass`, UTF-8 ranges, symbolic Boolean derivative `ExprStore`, minterm DFA, Hopcroft, `repsFree`, `rx.*`, `overlap`, trivia, `relex`, Unicode 17.0 tables, `TokenLog` | T-LEX, T-LEX-BOOL, T-LEX-ORACLE, T-LEX-LINEAR, T-RELEX, T-TOKENLOG                |
+| M2  | Combinators (3-valued `Nullability`, `label`, `hide`, `notFollowedBy`, `select`, `json.*`), `define`, lowering, IR optimization pass, analysis (cycles, productivity, Knuth repair tables)        | T-TYPES, T-LOWER, T-OPT-EQUIV, T-ANALYSIS                                         |
+| M3  | Tier 3 Persistent Streaming GLL (recognize mode, Schrödinger `feed`, deferred Tok dispatch, cycle-safe `expected()`)                                                                              | T-ORACLE-RECOGNIZE, T-PERSIST, T-EXPECTED, T-EXPECTED-CYCLE, T-STACK (recognize)  |
+| M4  | SPPF (inline first alt), two-phase iterative evaluation, canonical alt sorting, spans, resolvers, ambiguity, lossless Red-Green CST                                                               | T-ORACLE-COUNT, T-EVAL, T-AMBIG, T-SPANS, T-DETERMINISM, T-CUBIC, T-CST-ROUNDTRIP |
+| M5  | Leo + spine-trie reconstruction + `minSuffixCost`                                                                                                                                                 | T-LINEAR, T-LEO-EQUIV (incl. Bug 1–3 regression cases)                            |
+| M6  | Precedence DAGs, indexed exclusions (`forbid`), operator cliques, asymmetric operators, compile-time `notFollowedBy` specialization                                                               | T-PREC, T-PREC-DAG, T-DANGLING-ELSE, T-PREC-PRATT, T-PREC-ERRORS                  |
+| M7  | Tier 1 (`LL1_CLEAN` / `PRATT_CLEAN` flat stack + Zippy zipper), Tier 2 (Batch `FIRST`-dispatched Arena GLL + Smi `seen`), `certifyDeterministic`, AmbiDexter+SinBAD `analyze({ checkAmbiguity })` | T-FASTPATH-EQUIV, T-CERTIFY, T-AMBIG-ANALYZE, T-LINEAR (all tiers)                |
+| M8  | Enclosing `ErrorContext`, `display`, `hide`, `diagnose`, zero-search EOF completion, A\*+CPCT+ error recovery, `IncrementalSession`, `describe`                                                   | T-LABELS, T-CONTEXT, T-RECOVER, T-RECOVER-WIDE, T-RECOVER-EOF, T-INCREMENTAL      |
+| M9  | Hosted Lark, TCB1 export, registration and local decoding                                                                                                                                         | T-TCB1, T-HADAL                                                                   |
+| M10 | Docs, examples, benchmarks (Tier 1 vs Tier 2 vs Tier 3, Reps-free vs Reps), API review                                                                                                            | README examples compile and pass in CI                                            |
 
 ### 15.2 Suites
 
@@ -2339,36 +2040,30 @@ All v1.0 suites (`T-LEX`, `T-LEX-ORACLE`, `T-LEX-LINEAR`, `T-TOKENLOG`, `T-TYPES
 - **`T-CONTEXT`:** asserts `error.context` reports exact enclosing open rules & byte offsets on nested calls/blocks, and `diagnose` hooks attach hints only on failure.
 - **`T-RECOVER-WIDE` (Bug 5 regression) & `T-RECOVER-EOF`:** grammar with 30 expected tokens at statement start + single stray token (`Delete` must win, never dropped by beam!), `avoidInsert` prefers deleting stray token over inserting empty `Num`/`Ident`, CPCT+ forward ranking picks the non-cascading repair over an equal-cost cascading repair, and `((((((((((1` (10–50 unclosed parens) recovers in zero search via exact EOF completion!
 - **`T-INCREMENTAL`:** applies 50 random edits to a 5,000-token document via `IncrementalSession`; asserts `session.result` equals fresh `parse(newInput)` every time and reuses prefix checkpoints.
-- **`T-LARK-SYNTAX` & `T-LARK-REGEX`:** verifies every `hadal` regex rewrite (`\D`, `\W`, `\s`, `\S`, `\0`, `[\b]`, `\p{ID_Start}`, `asciiCaseInsensitive` with non-ASCII chars, `/`, `[...]` metachars, valid-UTF-8 `& ~(...)`), exact rule/terminal case mangling, and all `hadal` pre-flight budget errors (`T-LARK-BUDGETS`).
-- **`T-LARK-EQUIV` (differential property test against `hadal` / `llguidance`):** generates random `typecomb` grammars (with precedence DAGs, `nonAssoc`, `notFollowedBy`, overlapping keywords/idents, and gluing token pairs like `Return`+`Ident` and `Plus`+`Plus`):
-  1. Verifies every emitted Lark grammar compiles cleanly under `hadal`'s real Lark compiler (zero `Refusal`s!).
-  2. Samples valid strings from `hadal`'s matcher and asserts `compiled.parse(entry, bytes)._tag === "Parsed"` whenever `certifiedExact === true`!
-  3. Samples valid strings from `typecomb` and asserts `hadal` accepts them whenever `rollbackFree === true` (modulo mandatory `WS+` where inserted)!
-  4. Verifies `RollbackHazard` detects `12.foo` (`Num`/`Float`/`Dot`/`Ident`) with concrete witness!
-- **`T-TAPE-EQUIV` (differential property test against `hadal-grammar-oracle`):** feeds random valid inputs through `hadal-grammar-oracle` to produce self-contained binary Derivation Tapes, runs `compiled.evalTape(entry, tape, tapeMap)`, and asserts bit-for-bit deep equality with `compiled.parse(entry, bytes)` across precedence DAGs, left/right recursion, `notFollowedBy`, and `Calc`-style ASTs!
-- **`T-JSON-BYPASS` & `T-HADAL`:** tests `json.*` normal byte parsing (`parse`), `%json` Lark emission, `toCustomTool`, `toJsonSchemaFormat`, Tier 0A `decodeConstrainedText`, Tier 0B `decodeJsonTrusted` (and verifies `status: "incomplete"` is NEVER cast!), Tier 0C `decodeFromTape` (including cryptographic `sha256` mismatch rejection & ambiguity fallback), and Tier 1 `decodeTrusted`.
+- **T-TCB1** compares deterministic native and Wasm bytes, parser acceptance and next-byte masks with the Hadal oracle.
+- **T-HADAL** exercises grammar registration and binding, repeated tool names, unique call IDs and incomplete output handling.
 
 ---
 
 ## 16. Decision log
 
-| #   | Decision                                                                                                                                                                                                                                                                                                            | Rejected alternatives and why                                                                                                                                                                                                                                                                                   |
-| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| D1  | Three-tier engine: Tier 1 LL(1)/Pratt + Zippy, Tier 2 Batch Arena GLL (`FIRST`-dispatched), Tier 3 Persistent Streaming GLL                                                                                                                                                                                         | **Single unoptimized GLL for everything**: pays 10×–30× overhead on deterministic LL(1)/Pratt grammars (JSON, Calc) and allocates HeapNumbers/`Map`/`Set` per token in batch mode. **Pure LL(1)/LR(1)**: rejects general CFGs, indirect left recursion, and exact `expected()` on ambiguous grammars.           |
-| D2  | Symbolic Boolean derivative `ExprStore` (`&`, `~` over UTF-8 `ByteSet`) + minterm DFA + Hopcroft + `repsFree` fast path                                                                                                                                                                                             | **Thompson NFA only (v1.0)**: cannot support `&`/`~` token patterns, cannot cleanly run `toLark()` priority-overlap / gluing / rollback emptiness proofs, and allocates Reps `failed` Sets even on acyclic DFAs.                                                                                                |
-| D3  | Bitset `PrecState` supporting partial-order Precedence DAGs, asymmetric corners, indexed `forbid`, and operator cliques                                                                                                                                                                                             | **Numeric total order only (v1.0)**: cannot express incomparable operators (`&` vs `==`), dangling-else, asymmetric ternary, or indirect-recursion cliques.                                                                                                                                                     |
-| D4  | Compile-time finite-state `notFollowedBy` (`(forbidFirst, endForbid)` pure-CFG splitting)                                                                                                                                                                                                                           | **Runtime deferred completions**: complicates `step.ts`, Leo, and `expected()`, and cannot serialize to `hadal` Lark. Pure-CFG splitting has zero runtime GLL changes, preserves G6, and serializes 100% faithfully to Lark.                                                                                    |
-| D5  | 3-valued `Nullability` phantom index (`"nonempty" \| "nullable" \| Nullability`) on `Parser`                                                                                                                                                                                                                        | **2-valued `boolean` requiring `true` in `many`**: rejects recursive `many(g.ref("x"))`! **Full type-level global fixpoint**: hits TS recursion limits (`TS2589`). Kleene 3-valued logic catches `many(opt(x))` at `tsc` time in $O(1)$ depth while deferring recursive `ref` cleanly to `compile()`.           |
-| D6  | Two-phase `LeoPacked` evaluation + local spine-trie reconstruction + canonical alt sorting                                                                                                                                                                                                                          | **v1.0 inside-out Leo + flat spine alignment**: violated G8 on ambiguous chains (Bugs 1–3).                                                                                                                                                                                                                     |
-| D7  | Cycle-safe iterative reverse-propagation from exit nodes in `expected()`                                                                                                                                                                                                                                            | **v1.0 upward walk over `startPos === j`**: infinite-looped on left-recursive GSS cycles (Bug 4).                                                                                                                                                                                                               |
-| D8  | Bucketed A\* + CPCT+ (`(2,2,3,0)` costs, `avoidInsert`, `Shift`, `recognize`-mode forward ranking, `maxRepairSteps`) + zero-search exact EOF completion                                                                                                                                                             | **v1.0 `beamWidth = 16` sorted `Insert < Replace < Delete`**: dropped all `Replace`/`Delete` edits when ≥ 16 tokens were expected (Bug 5) and failed on > 3 unclosed delimiters at EOF. **Wall-clock timeout**: violates G7 determinism.                                                                        |
-| D9  | Certified `toLark()` with exact precedence/follow expansion, compact inline EBNF (`*`/`+`), normalized `CharClass` regex emission, and 3-theorem lexical equivalence (`& ~(...)` + universal-separator `WS+` + rollback check)                                                                                      | **Dumping raw `RuleIR` & raw JS `RegExp.source`**: blows `hadal`'s 1,000-rule limit, triggers $O(n)$ Earley rows (no Leo in `hadal`), hits `hadal`'s `\D`/`\W`/`\s`/`\0`/`\p{}`/`UnicodeCase` divergences, and silently desyncs on keyword/gluing/precedence mismatches.                                        |
-| D10 | Honest 4-tier `hadal` extraction (Tier 0A zero-parse `ConstrainedText`, Tier 0B zero-GLL `JSON.parse` via `json.*`, Tier 0C zero-parse `hadal` Derivation Tape `evalTape`, Tier 1 ~10 µs zero-SPPF `decodeTrusted` for hosted OpenAI) + `hadal` C++26 co-design (Leo, rollback, Unicode 17.0 parity, post-EOS tape) | **Unchecked `raw as AST` cast**: impossible in JS for non-JSON ASTs and unsound on `status: "incomplete"` truncation. **Treating `hadal` as frozen**: leaves `RollbackHazard`, non-Leo Earley blowups, multi-KB `\p{...}` expansions, and forces client-side re-parsing even though `hadal` already ran Earley! |
-| D11 | Schrödinger `overlap: true` tokens on global maximal-munch DFA                                                                                                                                                                                                                                                      | **Full scannerless GLL**: loses token-level `expected()` and hurts speed. **Requiring manual lexer modes for contextual keywords**: unnecessary boilerplate when equal-length bitset acceptance solves `async`/`type`/`from`/`match` in $O(1)$.                                                                 |
-| D12 | Opt-in Lossless Red-Green CST (`parseCst`) + `TokenSpec.trivia` capture over existing SPPF                                                                                                                                                                                                                          | **Always building CSTs / attaching trivia to `Parser<T>`**: complicates AST combinators and taxes callers who only want typed ASTs.                                                                                                                                                                             |
-| D13 | Branded `certifyDeterministic()` returning `DeterministicCompiled` (erasing `Ambiguous`)                                                                                                                                                                                                                            | **Runtime-only ambiguity**: forces every JSON/Calc caller to handle an unreachable `Ambiguous` branch.                                                                                                                                                                                                          |
-| D14 | Hybrid AmbiDexter + SinBAD opt-in ambiguity checker (`analyze({ checkAmbiguity: true })`)                                                                                                                                                                                                                           | **Running exhaustive ambiguity search inside `compile()`**: too slow for startup; opt-in with deterministic step budget gives zero-false-positive witnesses in CI/tooling.                                                                                                                                      |
-| D15 | Preserved from v1.0: UTF-8 `Uint8Array` only, zero `eval`/codegen, casts quarantined to `erased.ts`, `Token.origin`, operation-count complexity gates, `TokenLog` omitted in `recognize`, zero runtime dependencies                                                                                                 | Same rationale as v1.0 D6–D16; Engine stays in TypeScript so persistent states share JS GC while batch mode uses zero-GC `Int32Array` arenas.                                                                                                                                                                   |
+| #   | Decision                                                                                                                                                                                                            | Rejected alternatives and why                                                                                                                                                                                                                                                                         |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| D1  | Three-tier engine: Tier 1 LL(1)/Pratt + Zippy, Tier 2 Batch Arena GLL (`FIRST`-dispatched), Tier 3 Persistent Streaming GLL                                                                                         | **Single unoptimized GLL for everything**: pays 10×–30× overhead on deterministic LL(1)/Pratt grammars (JSON, Calc) and allocates HeapNumbers/`Map`/`Set` per token in batch mode. **Pure LL(1)/LR(1)**: rejects general CFGs, indirect left recursion, and exact `expected()` on ambiguous grammars. |
+| D2  | Symbolic Boolean derivative `ExprStore` (`&`, `~` over UTF-8 `ByteSet`) + minterm DFA + Hopcroft + `repsFree` fast path                                                                                             | **Thompson NFA only (v1.0)**: cannot support `&`/`~` token patterns, cannot cleanly run `toLark()` priority-overlap / gluing / rollback emptiness proofs, and allocates Reps `failed` Sets even on acyclic DFAs.                                                                                      |
+| D3  | Bitset `PrecState` supporting partial-order Precedence DAGs, asymmetric corners, indexed `forbid`, and operator cliques                                                                                             | **Numeric total order only (v1.0)**: cannot express incomparable operators (`&` vs `==`), dangling-else, asymmetric ternary, or indirect-recursion cliques.                                                                                                                                           |
+| D4  | Finite-state token guards                                                                                                                                                                                           | The byte projection carries guards across skip tokens.                                                                                                                                                                                                                                                |
+| D5  | 3-valued `Nullability` phantom index (`"nonempty" \| "nullable" \| Nullability`) on `Parser`                                                                                                                        | **2-valued `boolean` requiring `true` in `many`**: rejects recursive `many(g.ref("x"))`! **Full type-level global fixpoint**: hits TS recursion limits (`TS2589`). Kleene 3-valued logic catches `many(opt(x))` at `tsc` time in $O(1)$ depth while deferring recursive `ref` cleanly to `compile()`. |
+| D6  | Two-phase `LeoPacked` evaluation + local spine-trie reconstruction + canonical alt sorting                                                                                                                          | **v1.0 inside-out Leo + flat spine alignment**: violated G8 on ambiguous chains (Bugs 1–3).                                                                                                                                                                                                           |
+| D7  | Cycle-safe iterative reverse-propagation from exit nodes in `expected()`                                                                                                                                            | **v1.0 upward walk over `startPos === j`**: infinite-looped on left-recursive GSS cycles (Bug 4).                                                                                                                                                                                                     |
+| D8  | Bucketed A\* + CPCT+ (`(2,2,3,0)` costs, `avoidInsert`, `Shift`, `recognize`-mode forward ranking, `maxRepairSteps`) + zero-search exact EOF completion                                                             | **v1.0 `beamWidth = 16` sorted `Insert < Replace < Delete`**: dropped all `Replace`/`Delete` edits when ≥ 16 tokens were expected (Bug 5) and failed on > 3 unclosed delimiters at EOF. **Wall-clock timeout**: violates G7 determinism.                                                              |
+| D9  | Share the Idris exporter between native and Wasm targets                                                                                                                                                            | Keeps lexical policy in one compiler.                                                                                                                                                                                                                                                                 |
+| D10 | Evaluate completed calls locally                                                                                                                                                                                    | The retained entry owns host actions.                                                                                                                                                                                                                                                                 |
+| D11 | Schrödinger `overlap: true` tokens on global maximal-munch DFA                                                                                                                                                      | **Full scannerless GLL**: loses token-level `expected()` and hurts speed. **Requiring manual lexer modes for contextual keywords**: unnecessary boilerplate when equal-length bitset acceptance solves `async`/`type`/`from`/`match` in $O(1)$.                                                       |
+| D12 | Opt-in Lossless Red-Green CST (`parseCst`) + `TokenSpec.trivia` capture over existing SPPF                                                                                                                          | **Always building CSTs / attaching trivia to `Parser<T>`**: complicates AST combinators and taxes callers who only want typed ASTs.                                                                                                                                                                   |
+| D13 | Branded `certifyDeterministic()` returning `DeterministicCompiled` (erasing `Ambiguous`)                                                                                                                            | **Runtime-only ambiguity**: forces every JSON/Calc caller to handle an unreachable `Ambiguous` branch.                                                                                                                                                                                                |
+| D14 | Hybrid AmbiDexter + SinBAD opt-in ambiguity checker (`analyze({ checkAmbiguity: true })`)                                                                                                                           | **Running exhaustive ambiguity search inside `compile()`**: too slow for startup; opt-in with deterministic step budget gives zero-false-positive witnesses in CI/tooling.                                                                                                                            |
+| D15 | Preserved from v1.0: UTF-8 `Uint8Array` only, zero `eval`/codegen, casts quarantined to `erased.ts`, `Token.origin`, operation-count complexity gates, `TokenLog` omitted in `recognize`, zero runtime dependencies | Same rationale as v1.0 D6–D16; Engine stays in TypeScript so persistent states share JS GC while batch mode uses zero-GC `Int32Array` arenas.                                                                                                                                                         |
 
 ---
 
@@ -2393,7 +2088,6 @@ The following extensions are explicitly designed to layer cleanly onto v2.0's ar
 - **GSS / SPPF:** Graph-Structured Stack; binarized Shared Packed Parse Forest (inline first alternative in v2.0; `Int32Array` SoA arenas in Tier 2 batch mode).
 - **Leo chain:** Compressed deterministic sequence of right-final completions carrying $O(1)$ `minSuffixCost`.
 - **Operator clique:** One or more mutually recursive rules sharing a partial-order precedence DAG and corner bounds.
-- **Universal separator:** A skip token $S$ that never glues with either side of any gluing token pair $(A, B)$, guaranteeing $L_{\text{hadal}} \subseteq L_{\text{typecomb}}$ when inserted mandatorily (`WS+`).
 - **Schrödinger token:** A maximal-munch token carrying multiple equal-length parse kinds (`overlap: true`) disambiguated by the parser frontier.
 - **Green / Red CST:** Position-independent immutable syntax tree (`GreenNode`) paired with an ephemeral offset-and-parent facade (`CstNode`).
 

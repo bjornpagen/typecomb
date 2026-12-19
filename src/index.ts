@@ -11,7 +11,7 @@ export {
 	type ExecutionTier,
 	type GluingStrategy,
 	type LarkArtifact,
-	type LarkDialect,
+	type ByteGrammar,
 	type LarkGuarantees,
 	type LarkOptions,
 	type LarkProblem,
@@ -30,12 +30,6 @@ export {
 	type RegexFeature,
 	type Token
 } from "./errors.ts"
-export {
-	decodeHdt1Header,
-	extractHdt1Text,
-	type Hdt1Header,
-	type LarkTapeMap
-} from "./eval/tape.ts"
 export {
 	branches,
 	type DefineOptions,

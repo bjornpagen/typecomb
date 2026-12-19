@@ -1,7 +1,7 @@
 {
 	"name": "typecomb",
-	"version": "2.0.0",
-	"description": "Total, multi-tier typed parser combinators powered by a verified Idris 2 Wasm64+SIMD kernel with symbolic Boolean derivative lexing, certified Lark emission, and zero-parse HDT1 derivation tapes.",
+	"version": "3.0.0",
+	"description": "Total, multi-tier typed parser combinators powered by a verified Idris 2 Wasm64+SIMD kernel with symbolic Boolean derivative lexing, certified Lark emission, and TCB1 byte grammars.",
 	"license": "0BSD",
 	"files": [
 		"dist",

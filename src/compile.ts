@@ -1,18 +1,5 @@
-import {
-	assertNever,
-	type Expectation,
-	GrammarError,
-	type GrammarProblem,
-	type Token
-} from "./errors.ts"
-import {
-	evalEvents,
-	evalTape,
-	HDT1_FLAG_UNAMBIGUOUS,
-	larkBranchKey,
-	type LarkTapeMap,
-	packHdt1
-} from "./eval/tape.ts"
+import { type Expectation, GrammarError, type GrammarProblem, type Token } from "./errors.ts"
+import { evalEvents } from "./eval/events.ts"
 import { getGrammarDef, type Grammar } from "./grammar.ts"
 import { asObjectRecord, recoverKind, recoverTokenSet, recoverValue } from "./internal/erased.ts"
 import { JsonSchemaViolation, toJsonSchema } from "./json.ts"
@@ -29,7 +16,10 @@ import { getKernelSync, type IdrisModuleInstance } from "./wasm-host.ts"
 import { encodeGrammarToTgs1, encodeTokensOnlyTgs1, type EncodedGrammar } from "./wire-tgs1.ts"
 
 export type ExecutionTier = "Tier0A_Fused" | "Tier0B_Direct" | "Tier1_Gll"
-export type LarkDialect = "openai-lark" | "hadal-lark"
+export interface ByteGrammar {
+	readonly id: string
+	readonly bytes: Uint8Array
+}
 export type GluingStrategy = "strict" | "allow-unsafe"
 
 export interface CompileOptions {
@@ -37,7 +27,6 @@ export interface CompileOptions {
 	readonly kernel?: IdrisModuleInstance
 }
 export interface LarkOptions {
-	readonly dialect?: LarkDialect
 	readonly compact?: boolean
 	readonly gluingStrategy?: GluingStrategy
 	readonly maxBytes?: number
@@ -51,7 +40,6 @@ export interface LarkGuarantees {
 	readonly certifiedExact: boolean
 	readonly lexEquiv: boolean
 	readonly syntaxEquiv: boolean
-	readonly tapeBijection: boolean
 	readonly isJsonIsomorphic: boolean
 }
 export type LarkProblem<K extends string = string> =
@@ -66,11 +54,9 @@ export interface LarkArtifact<K extends string, T> {
 	readonly _type?: () => T
 	readonly _kinds?: () => K
 	readonly entry: string
-	readonly dialect: LarkDialect
 	readonly grammar: string
 	readonly sha256: string
 	readonly stats: LarkStats
-	readonly tapeMap: LarkTapeMap
 	readonly guarantees: LarkGuarantees
 	readonly jsonSchema?: Readonly<Record<string, unknown>>
 }
@@ -107,6 +93,9 @@ export interface AnalysisReport<K extends string = string> {
 	readonly ambiguity: AmbiguityAnalysis<K>
 }
 
+/** Internal to the package. Registered batches must finish parsing before running any action. */
+export const deferParse = Symbol("deferParse")
+
 export interface CompiledEntry<K extends string, T, SK extends string = string> {
 	readonly entry: string
 	readonly tier: ExecutionTier
@@ -115,15 +104,13 @@ export interface CompiledEntry<K extends string, T, SK extends string = string> 
 	readonly dfaStates: number
 	readonly dfaClasses: number
 	readonly tokens: TokenSet<K, SK>
-	readonly specBytes: Uint8Array
 	lex(input: string | Uint8Array): LexResult<K, SK>
 	parse(input: string | Uint8Array): ParseResult<K, T>
-	parseToHdt1(input: string | Uint8Array): ParseResult<K, Uint8Array>
+	[deferParse](input: string | Uint8Array): ParseResult<K, () => ParseResult<K, T>>
+	toByteGrammar(): ByteGrammar
 	recognize(input: string | Uint8Array): boolean
 	analyze(options?: AnalyzeOptions): AnalysisReport<K>
 	toLark(options?: LarkOptions): LarkResult<K, T>
-	evalTape(hdt1: Uint8Array, tapeMap?: LarkTapeMap): ParseResult<K, T>
-	decodeTape(hdt1: Uint8Array, tapeMap?: LarkTapeMap): ParseResult<K, T>
 }
 
 export interface Compiled<K extends string, Rules, SK extends string = string> {
@@ -134,25 +121,12 @@ export interface Compiled<K extends string, Rules, SK extends string = string> {
 		entry: N,
 		input: string | Uint8Array
 	): ParseResult<K, Rules[N]>
-	parseToHdt1<N extends keyof Rules & string>(
-		entry: N,
-		input: string | Uint8Array
-	): ParseResult<K, Uint8Array>
+	toByteGrammar<N extends keyof Rules & string>(entry: N): ByteGrammar
 	recognize<N extends keyof Rules & string>(entry: N, input: string | Uint8Array): boolean
 	tierOf<N extends keyof Rules & string>(entry: N): ExecutionTier
 	isDeterministic<N extends keyof Rules & string>(entry: N): boolean
 	analyze<N extends keyof Rules & string>(entry: N, options?: AnalyzeOptions): AnalysisReport<K>
 	toLark<N extends keyof Rules & string>(entry: N, options?: LarkOptions): LarkResult<K, Rules[N]>
-	evalTape<N extends keyof Rules & string>(
-		entry: N,
-		hdt1: Uint8Array,
-		tapeMap?: LarkTapeMap
-	): ParseResult<K, Rules[N]>
-	decodeTape<N extends keyof Rules & string>(
-		entry: N,
-		hdt1: Uint8Array,
-		tapeMap?: LarkTapeMap
-	): ParseResult<K, Rules[N]>
 }
 
 const recOf = (x: unknown): Readonly<Record<string, unknown>> | null =>
@@ -355,14 +329,12 @@ function callEmitLark<K extends string, T>(
 	encoded: EncodedGrammar,
 	options?: LarkOptions
 ): LarkResult<K, T> {
-	const dialect: LarkDialect = options?.dialect ?? "hadal-lark"
 	const gluingStrategy: GluingStrategy = options?.gluingStrategy ?? "strict"
 	const rawMaxBytes = options?.maxBytes
 	const wireMaxBytes = rawMaxBytes !== undefined && rawMaxBytes > 0 ? Math.floor(rawMaxBytes) : 0
 	const res = kernel.call(
 		"emitLarkFromSpec",
 		encoded.specBytes,
-		dialect === "hadal-lark" ? 1 : 0,
 		options?.compact ? 1 : 0,
 		gluingStrategy === "allow-unsafe" ? 1 : 0,
 		wireMaxBytes
@@ -384,10 +356,9 @@ function callEmitLark<K extends string, T>(
 		return { _tag: "Err", problems: [prob] }
 	}
 	const r = recOf(res.value)
-	const lexEquiv = boolOf(r?.["lexEquiv"], true)
-	const syntaxEquiv = boolOf(r?.["syntaxEquiv"], true)
-	const tapeBijection = boolOf(r?.["tapeBiject"], true)
-	const certifiedExact = boolOf(r?.["certifiedExact"], lexEquiv && syntaxEquiv && tapeBijection)
+	const lexEquiv = boolOf(r?.["lexEquiv"], false)
+	const syntaxEquiv = boolOf(r?.["syntaxEquiv"], false)
+	const certifiedExact = boolOf(r?.["certifiedExact"], lexEquiv && syntaxEquiv)
 	const stats: LarkStats = {
 		bytes: numOf(r?.["statsBytes"]),
 		rules: numOf(r?.["statsRules"]),
@@ -405,36 +376,19 @@ function callEmitLark<K extends string, T>(
 			]
 		}
 	}
-	const tokOrigIds = Array.isArray(r?.["tokOrigIds"])
-		? r["tokOrigIds"].map((x) => numOf(x, -1))
-		: []
-	const bRules = Array.isArray(r?.["branchRules"]) ? r["branchRules"] : []
-	const bIdxs = Array.isArray(r?.["branchIdxs"]) ? r["branchIdxs"] : []
-	const bOrigR = Array.isArray(r?.["branchOrigR"]) ? r["branchOrigR"] : []
-	const bOrigB = Array.isArray(r?.["branchOrigB"]) ? r["branchOrigB"] : []
-	const branchLookup = new Map<number, readonly [number, number]>()
-	for (let i = 0; i < bRules.length; i += 1) {
-		branchLookup.set(larkBranchKey(numOf(bRules[i]), numOf(bIdxs[i])), [
-			numOf(bOrigR[i]),
-			numOf(bOrigB[i])
-		])
-	}
 	const jsonSchema =
 		encoded.jsonRootSchema !== null ? toJsonSchema(encoded.jsonRootSchema) : undefined
 	return {
 		_tag: "Ok",
 		artifact: {
 			entry: encoded.entryName,
-			dialect,
 			grammar: strOf(r?.["grammarText"]),
 			sha256: strOf(r?.["sha256Hex"]),
 			stats,
-			tapeMap: { terminalToTok: Int32Array.from(tokOrigIds), branchLookup },
 			guarantees: {
 				certifiedExact,
 				lexEquiv,
 				syntaxEquiv,
-				tapeBijection,
 				isJsonIsomorphic: encoded.jsonRootSchema !== null
 			},
 			...(jsonSchema !== undefined ? { jsonSchema } : {})
@@ -481,12 +435,27 @@ function compileSingleEntry<K extends string, T, SK extends string>(
 	const tier = tierOfCode(numOf(r?.["tier"], 2))
 	const tokenSet = recoverTokenSet<K, SK>(def.tokenSet)
 
-	let cachedHadalSha256: string | null = null
-	const getHadalSha256 = (): string => {
-		if (cachedHadalSha256 !== null) return cachedHadalSha256
-		const lark = callEmitLark<K, T>(kernel, encoded, { dialect: "hadal-lark", compact: false })
-		cachedHadalSha256 = lark._tag === "Ok" ? lark.artifact.sha256 : "0".repeat(64)
-		return cachedHadalSha256
+	let cachedGrammar: ByteGrammar | undefined
+	const toByteGrammar = (): ByteGrammar => {
+		if (encoded.hasJsonValidator)
+			throw new GrammarError([
+				{
+					_tag: "KernelError",
+					message: "TCB1 cannot project local JSON validators. Use JSON Schema output."
+				}
+			])
+		if (cachedGrammar === undefined) {
+			const res = kernel.call("emitByteGrammarFromSpec", encoded.specBytes)
+			if (res._tag === "Refused")
+				throw new GrammarError([grammarProblemFromKernel(res.error, entry)])
+			const bundle = recOf(res.value)
+			const bytes = bundle?.["bytes"]
+			const id = bundle?.["sha256Hex"]
+			if (!(bytes instanceof Uint8Array) || typeof id !== "string" || !/^[0-9a-f]{64}$/u.test(id))
+				throw new GrammarError([{ _tag: "KernelError", message: "Invalid TCB1 export result" }])
+			cachedGrammar = { id, bytes }
+		}
+		return { id: cachedGrammar.id, bytes: cachedGrammar.bytes.slice() }
 	}
 
 	const catchJsonViolation = (fn: () => ParseResult<K, T>): ParseResult<K, T> => {
@@ -509,17 +478,11 @@ function compileSingleEntry<K extends string, T, SK extends string>(
 		}
 	}
 
-	const runEvalTape = (hdt1: Uint8Array, tapeMap?: LarkTapeMap): ParseResult<K, T> =>
-		catchJsonViolation(() => evalTape<K, T>(def.tokens, encoded.actions, entry, hdt1, tapeMap))
-
-	const runParseEvents = (
-		bytes: Uint8Array
-	): ParseResult<K, { readonly flags: number; readonly events: readonly number[] }> => {
+	const runParseEvents = (bytes: Uint8Array): ParseResult<K, readonly number[]> => {
 		const res = kernel.call("parseCompiled", compiledBytes, bytes)
 		if (res._tag === "Refused")
 			return parseFailureFromKernel<K>(res.error, encoded, def.tokens, bytes)
 		const rec = recOf(res.value)
-		const flags = numOf(rec?.["flags"], HDT1_FLAG_UNAMBIGUOUS)
 		const rawEvents = rec?.["events"]
 		if (!Array.isArray(rawEvents)) {
 			return {
@@ -527,44 +490,27 @@ function compileSingleEntry<K extends string, T, SK extends string>(
 				error: { _tag: "UnexpectedEnd", offset: 0, expected: [], context: [] }
 			}
 		}
-		if ((flags & HDT1_FLAG_UNAMBIGUOUS) === 0) {
-			return {
-				_tag: "Ambiguous",
-				ambiguity: { rule: entry, span: { start: 0, end: bytes.byteLength }, reason: "no_resolver" }
-			}
-		}
 		return {
 			_tag: "Parsed",
-			value: { flags, events: recoverValue<readonly number[]>(rawEvents) },
+			value: recoverValue<readonly number[]>(rawEvents),
 			span: { start: 0, end: bytes.byteLength }
 		}
 	}
 
-	const runParseToHdt1 = (input: string | Uint8Array): ParseResult<K, Uint8Array> => {
+	const prepare = (input: string | Uint8Array): ParseResult<K, () => ParseResult<K, T>> => {
 		const bytes = encodeUtf8(input)
-		const evRes = runParseEvents(bytes)
-		if (evRes._tag !== "Parsed") return evRes
-		const tape = packHdt1(evRes.value.flags, getHadalSha256(), evRes.value.events, bytes)
-		return { _tag: "Parsed", value: tape, span: { start: 0, end: bytes.byteLength } }
-	}
-
-	const runParse = (input: string | Uint8Array): ParseResult<K, T> => {
-		const bytes = encodeUtf8(input)
-		const evRes = runParseEvents(bytes)
-		if (evRes._tag === "Parsed") {
-			return catchJsonViolation(() =>
-				evalEvents<K, T>(
-					def.tokens,
-					encoded.actions,
-					entry,
-					evRes.value.flags,
-					evRes.value.events,
-					bytes
-				)
-			)
+		const events = runParseEvents(bytes)
+		if (events._tag !== "Parsed") return events
+		return {
+			_tag: "Parsed",
+			span: events.span,
+			value: () =>
+				catchJsonViolation(() => evalEvents<K, T>(def.tokens, encoded, events.value, bytes))
 		}
-		if (evRes._tag === "Rejected" || evRes._tag === "Ambiguous") return evRes
-		return assertNever(evRes)
+	}
+	const runParse = (input: string | Uint8Array): ParseResult<K, T> => {
+		const result = prepare(input)
+		return result._tag === "Parsed" ? result.value() : result
 	}
 
 	return {
@@ -575,7 +521,6 @@ function compileSingleEntry<K extends string, T, SK extends string>(
 		dfaStates: numOf(r?.["dfaStates"]),
 		dfaClasses: numOf(r?.["dfaClasses"]),
 		tokens: tokenSet,
-		specBytes: encoded.specBytes,
 		lex(input: string | Uint8Array): LexResult<K, SK> {
 			const raw = callLexTokens(kernel, compiledBytes, def.tokens, encodeUtf8(input))
 			return {
@@ -586,7 +531,8 @@ function compileSingleEntry<K extends string, T, SK extends string>(
 			}
 		},
 		parse: runParse,
-		parseToHdt1: runParseToHdt1,
+		[deferParse]: prepare,
+		toByteGrammar,
 		recognize: (input) => {
 			const bytes = encodeUtf8(input)
 			return (
@@ -595,20 +541,7 @@ function compileSingleEntry<K extends string, T, SK extends string>(
 			)
 		},
 		analyze: (analyzeOptions) => callAnalyzeSpec<K>(kernel, encoded, def.tokens, analyzeOptions),
-		toLark: (larkOptions) => {
-			const res = callEmitLark<K, T>(kernel, encoded, larkOptions)
-			if (
-				res._tag === "Ok" &&
-				(larkOptions?.dialect ?? "hadal-lark") === "hadal-lark" &&
-				!larkOptions?.compact &&
-				(larkOptions?.gluingStrategy ?? "strict") === "strict"
-			) {
-				cachedHadalSha256 = res.artifact.sha256
-			}
-			return res
-		},
-		evalTape: runEvalTape,
-		decodeTape: runEvalTape
+		toLark: (larkOptions) => callEmitLark<K, T>(kernel, encoded, larkOptions)
 	}
 }
 
@@ -652,13 +585,11 @@ export function compile<K extends string, Rules, SK extends string = string>(
 		entry: getEntry,
 		lex: (input) => tokenSet.lex(input),
 		parse: (entry, input) => getEntry(entry).parse(input),
-		parseToHdt1: (entry, input) => getEntry(entry).parseToHdt1(input),
+		toByteGrammar: (entry) => getEntry(entry).toByteGrammar(),
 		recognize: (entry, input) => getEntry(entry).recognize(input),
 		tierOf: (entry) => getEntry(entry).tier,
 		isDeterministic: (entry) => getEntry(entry).isDeterministic,
 		analyze: (entry, analyzeOptions) => getEntry(entry).analyze(analyzeOptions),
-		toLark: (entry, larkOptions) => getEntry(entry).toLark(larkOptions),
-		evalTape: (entry, hdt1, tapeMap) => getEntry(entry).evalTape(hdt1, tapeMap),
-		decodeTape: (entry, hdt1, tapeMap) => getEntry(entry).decodeTape(hdt1, tapeMap)
+		toLark: (entry, larkOptions) => getEntry(entry).toLark(larkOptions)
 	}
 }

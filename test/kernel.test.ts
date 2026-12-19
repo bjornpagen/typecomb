@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto"
 import { describe, expect, it } from "vitest"
+import { evalEvents } from "../src/eval/events.ts"
+import { getGrammarDef } from "../src/grammar.ts"
 import {
 	decodeConstrainedText,
-	decodeFromTape,
 	decodeJsonTrusted,
 	decodeTrusted,
 	type HadalResponseLike,
@@ -14,7 +15,6 @@ import {
 	between,
 	branches,
 	compile,
-	decodeHdt1Header,
 	describe as describeErr,
 	GrammarError,
 	grammar,
@@ -36,6 +36,7 @@ import {
 	toJsonSchema,
 	tokens
 } from "../src/index.ts"
+import { encodeGrammarToTgs1 } from "../src/wire-tgs1.ts"
 
 const enc = new TextEncoder()
 
@@ -51,10 +52,10 @@ describe("Wasm64 idris2ts host & Kernel.idr.wasm lifecycle", () => {
 		expect(syncInst.contract.operations.map((o) => o.name)).toEqual([
 			"analyzeSpec",
 			"compileSpec",
+			"emitByteGrammarFromSpec",
 			"emitLarkFromSpec",
 			"lexCompiled",
-			"parseCompiled",
-			"verifyHdt1Bytes"
+			"parseCompiled"
 		])
 		expect(syncInst.contractSha256).toBe(KERNEL_CONTRACT_SHA256)
 
@@ -212,7 +213,7 @@ describe("Boolean derivative lexer & UTF-8 via Kernel.idr.wasm", () => {
 	})
 })
 
-describe("LL(1) JSON grammar (Tier0A_Fused) & HDT1 parity", () => {
+describe("LL(1) JSON grammar (Tier0A_Fused)", () => {
 	const JSON_TOKENS = tokens({
 		LBrace: /\{/u,
 		RBrace: /\}/u,
@@ -290,14 +291,6 @@ describe("LL(1) JSON grammar (Tier0A_Fused) & HDT1 parity", () => {
 			expect(parsed._tag).toBe("Parsed")
 			if (parsed._tag === "Parsed") {
 				expect(parsed.value).toEqual(JSON.parse(s))
-			}
-
-			// HDT1 round-trip parity: parse(s) === evalTape(parseToHdt1(s))
-			const hdt1 = Json.parseToHdt1(s)
-			expect(hdt1._tag).toBe("Parsed")
-			if (hdt1._tag === "Parsed") {
-				const replayed = Json.evalTape(hdt1.value)
-				expect(replayed).toEqual(parsed)
 			}
 		}
 
@@ -692,7 +685,7 @@ describe("Combinators, notFollowedBy, select, ambiguity fail-closed & null-cycle
 	})
 })
 
-describe("Certified Lark emission, Hadal HDT1 round-trip, and json.* schema validation", () => {
+describe("Certified Lark emission, TCB1 grammar export, and json.* schema validation", () => {
 	const JSON_TOKENS = tokens({
 		LBrace: /\{/u,
 		RBrace: /\}/u,
@@ -709,7 +702,7 @@ describe("Certified Lark emission, Hadal HDT1 round-trip, and json.* schema vali
 		Space: { pattern: /[ \t\r\n]+/u, skip: true }
 	})
 
-	it("emits certified openai-lark and hadal-lark with exact SHA-256 and HDT1 verification", async () => {
+	it("emits certified hosted Lark and deterministic TCB1 with exact SHA-256", () => {
 		const T = tokens({
 			Num: /[0-9]+/u,
 			Plus: /\+/u,
@@ -731,7 +724,7 @@ describe("Certified Lark emission, Hadal HDT1 round-trip, and json.* schema vali
 		}))
 		const Expr = compile(G, "expr")
 
-		const openAi = Expr.toLark({ dialect: "openai-lark" })
+		const openAi = Expr.toLark({})
 		expect(openAi._tag).toBe("Ok")
 		if (openAi._tag !== "Ok") return
 		expect(openAi.artifact.guarantees.certifiedExact).toBe(true)
@@ -741,32 +734,28 @@ describe("Certified Lark emission, Hadal HDT1 round-trip, and json.* schema vali
 		expect(openAi.artifact.stats.terminals).toBeGreaterThan(0)
 		expect(toCustomTool("calc", "Calculate", openAi.artifact).format.syntax).toBe("lark")
 
-		const hadal = Expr.toLark({ dialect: "hadal-lark" })
-		expect(hadal._tag).toBe("Ok")
-		if (hadal._tag !== "Ok") return
-		expect(hadal.artifact.guarantees.certifiedExact).toBe(true)
-		expect(hadal.artifact.sha256).toBe(sha256Hex(hadal.artifact.grammar))
-		expect(hadal.artifact.stats.bytes).toBe(enc.encode(hadal.artifact.grammar).byteLength)
-		expect(hadal.artifact.stats.rules).toBeGreaterThan(0)
-		expect(hadal.artifact.stats.terminals).toBeGreaterThan(0)
-		expect(toCustomTool("calc", "Calculate", hadal.artifact).format.syntax).toBe("hadal-lark")
-
-		const compact = Expr.toLark({ dialect: "hadal-lark", compact: true })
+		const binary = Expr.toByteGrammar()
+		expect(binary.id).toBe(createHash("sha256").update(binary.bytes).digest("hex"))
+		expect(binary.bytes.slice(0, 4)).toEqual(enc.encode("TCB1"))
+		const saved = binary.bytes.slice()
+		binary.bytes.fill(0)
+		expect(Expr.toByteGrammar().bytes).toEqual(saved)
+		const compact = Expr.toLark({ compact: true })
 		expect(compact._tag).toBe("Ok")
 		if (compact._tag === "Ok") {
-			expect(compact.artifact.grammar.length).toBeLessThanOrEqual(hadal.artifact.grammar.length)
+			expect(compact.artifact.grammar.length).toBeLessThanOrEqual(openAi.artifact.grammar.length)
 			expect(compact.artifact.stats.bytes).toBe(enc.encode(compact.artifact.grammar).byteLength)
-			expect(compact.artifact.stats.bytes).toBeLessThanOrEqual(hadal.artifact.stats.bytes)
+			expect(compact.artifact.stats.bytes).toBeLessThanOrEqual(openAi.artifact.stats.bytes)
 		}
 
 		// maxBytes budget enforcement: exact bound passes, smaller bound fails with GrammarTooLarge
-		const exactCap = Expr.toLark({ dialect: "hadal-lark", maxBytes: hadal.artifact.stats.bytes })
+		const exactCap = Expr.toLark({ maxBytes: openAi.artifact.stats.bytes })
 		expect(exactCap._tag).toBe("Ok")
 
-		const tooSmall = Expr.toLark({ dialect: "hadal-lark", maxBytes: 10 })
+		const tooSmall = Expr.toLark({ maxBytes: 10 })
 		expect(tooSmall).toEqual({
 			_tag: "Err",
-			problems: [{ _tag: "GrammarTooLarge", actual: hadal.artifact.stats.bytes, limit: 10 }]
+			problems: [{ _tag: "GrammarTooLarge", actual: openAi.artifact.stats.bytes, limit: 10 }]
 		})
 
 		// gluingStrategy: "strict" refuses lexical merge conflict with no skip token;
@@ -776,14 +765,13 @@ describe("Certified Lark emission, Hadal HDT1 round-trip, and json.* schema vali
 			pair: seq(g.tok("Ident"), g.tok("Ident")).map(([a, b]) => [a.text, b.text] as const)
 		}))
 		const Glue = compile(GlueG, "pair")
-		expect(Glue.toLark({ dialect: "openai-lark", gluingStrategy: "strict" })._tag).toBe("Err")
+		expect(Glue.toLark({ gluingStrategy: "strict" })._tag).toBe("Err")
 
-		const unsafeGlue = Glue.toLark({ dialect: "openai-lark", gluingStrategy: "allow-unsafe" })
+		const unsafeGlue = Glue.toLark({ gluingStrategy: "allow-unsafe" })
 		expect(unsafeGlue._tag).toBe("Ok")
 		if (unsafeGlue._tag === "Ok") {
 			expect(unsafeGlue.artifact.guarantees.certifiedExact).toBe(false)
 			expect(unsafeGlue.artifact.guarantees.lexEquiv).toBe(false)
-			expect(unsafeGlue.artifact.guarantees.tapeBijection).toBe(false)
 			expect(unsafeGlue.artifact.guarantees.syntaxEquiv).toBe(true)
 			expect(unsafeGlue.artifact.stats.bytes).toBe(
 				enc.encode(unsafeGlue.artifact.grammar).byteLength
@@ -809,94 +797,9 @@ describe("Certified Lark emission, Hadal HDT1 round-trip, and json.* schema vali
 
 		const t1 = decodeTrusted(Expr, openAi.artifact, "calc", openAiResp)
 		expect(t1).toEqual({ _tag: "Ok", value: 14, tier: "fast-ll1-pratt" })
-
-		// Verify Kernel.parseToHdt1 embeds the EXACT hadal-lark SHA-256 and passes Idris verifyHdt1Bytes!
-		const hdt1Res = Expr.parseToHdt1("2 + 3 * 4")
-		expect(hdt1Res._tag).toBe("Parsed")
-		if (hdt1Res._tag !== "Parsed") return
-		const hdr = decodeHdt1Header(hdt1Res.value)
-		expect(hdr).not.toBeNull()
-		expect(hdr?.sha256Hex).toBe(hadal.artifact.sha256)
-
-		const kernel = await openKernel()
-		try {
-			const verOk = kernel.call("verifyHdt1Bytes", hadal.artifact.sha256, hdt1Res.value)
-			expect(verOk._tag).toBe("Ok")
-			const verBadHash = kernel.call("verifyHdt1Bytes", "0".repeat(64), hdt1Res.value)
-			expect(verBadHash._tag).toBe("Refused")
-		} finally {
-			kernel.close()
-		}
-
-		// Positive Tier 0C decodeFromTape round-trip (remap Kernel HDT1 events through inverse of hadal.artifact.tapeMap)
-		const tokToLarkTerm = new Map<number, number>()
-		hadal.artifact.tapeMap.terminalToTok.forEach((tokDecl, larkTerm) => {
-			if (!tokToLarkTerm.has(tokDecl)) tokToLarkTerm.set(tokDecl, larkTerm)
-		})
-		const origToLarkBr = new Map<string, readonly [number, number]>()
-		for (const [k, [or_, ob]] of hadal.artifact.tapeMap.branchLookup) {
-			const lr = Math.floor(k / 0x10000)
-			const lb = k % 0x10000
-			const key = `${or_}:${ob}`
-			if (!origToLarkBr.has(key)) origToLarkBr.set(key, [lr, lb])
-		}
-		const hadalSimTape = hdt1Res.value.slice()
-		const dv = new DataView(hadalSimTape.buffer, hadalSimTape.byteOffset, hadalSimTape.byteLength)
-		for (let i = 0; i < (hdr?.eventCount ?? 0); i += 1) {
-			const base = 48 + i * 16
-			const tagId = dv.getUint32(base, true)
-			const aux = dv.getUint32(base + 4, true)
-			const tag = (tagId >>> 31) & 1
-			const id = tagId & 0x7fffffff
-			if (tag === 0) {
-				const lt = tokToLarkTerm.get(id)
-				if (lt !== undefined) dv.setUint32(base, lt >>> 0, true)
-			} else {
-				const mapped = origToLarkBr.get(`${id}:${aux}`)
-				if (mapped !== undefined) {
-					dv.setUint32(base, (0x80000000 | mapped[0]) >>> 0, true)
-					dv.setUint32(base + 4, mapped[1] >>> 0, true)
-				}
-			}
-		}
-		const okHadalResp: HadalResponseLike = {
-			status: "completed",
-			output: [
-				{
-					type: "custom_tool_call",
-					call_id: "c1",
-					name: "calc",
-					input: Buffer.from(hadalSimTape).toString("base64")
-				}
-			]
-		}
-		expect(decodeFromTape(Expr, hadal.artifact, "calc", okHadalResp)).toEqual({
-			_tag: "Ok",
-			value: 14,
-			tier: "zero-parse-tape"
-		})
-
-		// Simulated Hadal base64 HDT1 response with tampered SHA-256 fails closed!
-		const badTape = hdt1Res.value.slice()
-		badTape[8] = (badTape[8] ?? 0) ^ 0xff
-		const badResp: HadalResponseLike = {
-			status: "completed",
-			output: [
-				{
-					type: "custom_tool_call",
-					call_id: "c2",
-					name: "calc",
-					input: Buffer.from(badTape).toString("base64")
-				}
-			]
-		}
-		expect(decodeFromTape(Expr, hadal.artifact, "calc", badResp)).toEqual({
-			_tag: "Err",
-			error: { _tag: "InvalidTape", reason: "sha256_mismatch" }
-		})
 	})
 
-	it("validates json.* schemas during parse/evalTape and emits strict RFC 8259 JSON Schema", () => {
+	it("validates json.* schemas during parse and emits strict RFC 8259 JSON Schema", () => {
 		const PlanSchema = json.object(
 			{
 				steps: json.array(
@@ -921,6 +824,7 @@ describe("Certified Lark emission, Hadal HDT1 round-trip, and json.* schema vali
 			plan: PlanSchema
 		}))
 		const Plan = compile(PlanG, "plan")
+		expect(() => Plan.toByteGrammar()).toThrow(/JSON validators/u)
 
 		const validJson = JSON.stringify({
 			steps: [{ action: "edit", target: "src/compile.ts" }],
@@ -966,4 +870,39 @@ describe("Certified Lark emission, Hadal HDT1 round-trip, and json.* schema vali
 		const decoded = decodeJsonTrusted(PlanSchema, resp)
 		expect(decoded).toEqual({ _tag: "Ok", value: JSON.parse(validJson), tier: "zero-parse-json" })
 	})
+})
+
+it("checks every local event before invoking a user action", () => {
+	let actions = 0
+	const t = tokens({ A: /a/u, B: /b/u, Space: { pattern: / +/u, skip: true } })
+	const def = getGrammarDef(
+		grammar(t).define<{ entry: string }>((g) => ({
+			entry: g.tok("A").map((a) => {
+				actions++
+				return a.text
+			})
+		}))
+	)
+	const encoded = encodeGrammarToTgs1(def, "entry")
+	const input = enc.encode("a")
+	const leaf = [0, 0, 0, 1]
+	const reduce = [0x80000000 + encoded.entryRuleId, 0, 0, 1]
+	const valid = [...leaf, ...reduce]
+	for (const events of [
+		[...valid, ...valid],
+		[...valid, ...reduce],
+		[...valid, 0],
+		[1, 0, 0, 1, ...reduce],
+		[2, 0, 0, 1, ...reduce],
+		[...leaf, ...reduce.slice(0, 3), 2],
+		[...leaf, 0x80000000 + encoded.entryRuleId, 99, 0, 1]
+	]) {
+		expect(evalEvents(def.tokens, encoded, events, input)._tag).toBe("Rejected")
+		expect(actions).toBe(0)
+	}
+	expect(evalEvents(def.tokens, encoded, valid, input)).toMatchObject({
+		_tag: "Parsed",
+		value: "a"
+	})
+	expect(actions).toBe(1)
 })

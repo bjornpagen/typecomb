@@ -1,5 +1,10 @@
 import { describe, test } from "vitest"
-import { decodeJsonTrusted, type HadalResponseLike } from "../src/hadal/index.ts"
+import {
+	decodeCalls,
+	prepareTool,
+	decodeJsonTrusted,
+	type HadalResponseLike
+} from "../src/hadal/index.ts"
 import {
 	alt,
 	between,
@@ -80,9 +85,6 @@ const payloadText = JSON.stringify({
 	items: Array.from({ length: 20 }, (_, i) => ({ id: i, name: `item_${i}`, active: i % 2 === 0 }))
 })
 const payloadBytes = new TextEncoder().encode(payloadText)
-const hdt1Res = Json.parseToHdt1(payloadBytes)
-if (hdt1Res._tag !== "Parsed") throw new Error("Failed to pre-encode HDT1 benchmark fixture")
-const payloadHdt1 = hdt1Res.value
 const hadalResp: HadalResponseLike = {
 	status: "completed",
 	output: [{ type: "message", content: [{ type: "output_text", text: payloadText }] }]
@@ -113,25 +115,34 @@ const Expr = compile(
 	})),
 	"e"
 )
-const exprBytes = new TextEncoder().encode("1 + 2 * (3 + 4 * 5) + 6 * 7 + (8 + 9) * 10")
+const exprText = "1 + 2 * (3 + 4 * 5) + 6 * 7 + (8 + 9) * 10"
+const exprBytes = new TextEncoder().encode(exprText)
+const prepared = prepareTool(Expr, "calc")
+const callResponse: HadalResponseLike = {
+	status: "completed",
+	tools: [prepared.tool],
+	output: [{ type: "custom_tool_call", name: "calc", call_id: "c", input: exprText }]
+}
+const sample = decodeCalls(callResponse, prepared)
+if (!sample.ok || sample.value[0]?.value !== 259) throw new Error("Invalid benchmark input")
 
 describe("Typecomb Idris Wasm64 kernel throughput", () => {
-	test("JSON & Expr Wasm64 kernel vs zero-parse HDT1 evalTape", async ({ bench }) => {
+	test("JSON & Expr Wasm64 kernel", async ({ bench }) => {
 		await bench.compare(
 			bench("Tier 0B: native JSON.parse bypass (decodeJsonTrusted)", () => {
 				decodeJsonTrusted(PayloadSchema, hadalResp)
 			}),
-			bench("Tier 0C: zero-parse HDT1 V8 evalTape (JSON ~1 KB)", () => {
-				Json.evalTape(payloadHdt1)
-			}),
 			bench("End-to-end: TS -> Kernel.idr.wasm lexTokens (JSON ~1 KB)", () => {
 				Json.lex(payloadBytes)
 			}),
-			bench("End-to-end: TS -> Kernel.idr.wasm parseToHdt1 + evalTape (JSON ~1 KB)", () => {
+			bench("End-to-end: TS -> Kernel.idr.wasm parseCompiled + evalEvents (JSON ~1 KB)", () => {
 				Json.parse(payloadBytes)
 			}),
 			bench("End-to-end: TS -> Kernel.idr.wasm Precedence Expr parse", () => {
 				Expr.parse(exprBytes)
+			}),
+			bench("Completed TCB1 call: check binding and parse the same expression", () => {
+				decodeCalls(callResponse, prepared)
 			})
 		)
 	})
