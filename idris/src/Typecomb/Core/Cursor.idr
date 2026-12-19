@@ -950,13 +950,11 @@ growTapeWriterIO w = do
       pure (MkTapeWriter w.wCount newCap ts ax bo bl sl el)
     else pure (MkTapeWriter w.wCount newCap ts ax bo bl sl el)
 
-||| Concrete `IO` token append (zero `HasIO` dictionary overhead).
-export %inline
-pushTapeTokIO : TapeWriter -> (tag : Bits8) -> (aux : Bits32) ->
-                (byteOff : Int) -> (byteLen : Int) ->
-                (startLC : Bits64) -> (endLC : Bits64) -> IO TapeWriter
-pushTapeTokIO w0 tag ax off len slc elc = do
-  w <- if w0.wCount + 3 >= w0.wCap then growTapeWriterIO w0 else pure w0
+%inline
+writeAndBumpIO : TapeWriter -> (tag : Bits8) -> (aux : Bits32) ->
+                 (byteOff : Int) -> (byteLen : Int) ->
+                 (startLC : Bits64) -> (endLC : Bits64) -> IO TapeWriter
+writeAndBumpIO w tag ax off len slc elc = do
   let i    = w.wCount
       off4 = prim__shl_Int i 2
       off8 = prim__shl_Int i 3
@@ -967,6 +965,18 @@ pushTapeTokIO w0 tag ax off len slc elc = do
   setBits64 w.wStartLC off8 slc
   setBits64 w.wEndLC   off8 elc
   pure ({ wCount := i + 1 } w)
+
+||| Concrete `IO` token append (zero `HasIO` dictionary overhead).
+export %inline
+pushTapeTokIO : TapeWriter -> (tag : Bits8) -> (aux : Bits32) ->
+                (byteOff : Int) -> (byteLen : Int) ->
+                (startLC : Bits64) -> (endLC : Bits64) -> IO TapeWriter
+pushTapeTokIO w0 tag ax off len slc elc =
+  if w0.wCount + 3 >= w0.wCap
+    then do
+      w <- growTapeWriterIO w0
+      writeAndBumpIO w tag ax off len slc elc
+    else writeAndBumpIO w0 tag ax off len slc elc
 
 ||| Finalize a `TapeWriter` by writing 3 `TOK_END_INPUT` sentinels at slots
 ||| `count`, `count + 1`, and `count + 2` with `eofLC` and freezing into an

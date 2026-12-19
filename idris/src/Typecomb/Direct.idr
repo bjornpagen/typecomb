@@ -216,7 +216,7 @@ altIO : DirectState lg rem ->
         (DirectState lg rem -> IO (DirectRes True rem lg err a)) ->
         (DirectState lg rem -> IO (DirectRes True rem lg err a)) ->
         IO (DirectRes True rem lg err a)
-altIO = alt0IO {c1 = True} {c2 = True}
+altIO st f g = alt0IO {c1 = True} {c2 = True} st f g
 
 export %inline
 optWithIO : a -> DirectState lg rem ->
