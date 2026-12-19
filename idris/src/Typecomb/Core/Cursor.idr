@@ -755,11 +755,15 @@ tapeAuxIO t i = getBits32 t.aux (prim__shl_Int i 2)
 
 export %inline
 tapeOffIO : TokenTape -> Int -> IO Int
-tapeOffIO t i = cast <$> getBits32 t.byteOff (prim__shl_Int i 2)
+tapeOffIO t i = do
+  v <- getBits32 t.byteOff (prim__shl_Int i 2)
+  pure (cast v)
 
 export %inline
 tapeLenIO : TokenTape -> Int -> IO Int
-tapeLenIO t i = cast <$> getBits32 t.byteLen (prim__shl_Int i 2)
+tapeLenIO t i = do
+  v <- getBits32 t.byteLen (prim__shl_Int i 2)
+  pure (cast v)
 
 export %inline
 tapeStartLCIO : TokenTape -> Int -> IO Bits64
@@ -771,7 +775,9 @@ tapeEndLCIO t i = getBits64 t.endLC (prim__shl_Int i 3)
 
 export %inline
 tapeStartColIO : TokenTape -> Int -> IO Int
-tapeStartColIO t i = unpackCol <$> getBits64 t.startLC (prim__shl_Int i 3)
+tapeStartColIO t i = do
+  v <- getBits64 t.startLC (prim__shl_Int i 3)
+  pure (unpackCol v)
 
 export %inline
 tapeSliceIO : TokenTape -> Int -> IO String
@@ -917,13 +923,40 @@ pushTapeTok w0 tag ax off len slc elc = do
   writeSlot w w.wCount tag ax off len slc elc
   pure ({ wCount := w.wCount + 1 } w)
 
+allocTapeColsIO : Int -> IO (Maybe (Buffer, Buffer, Buffer, Buffer, Buffer, Buffer))
+allocTapeColsIO cap = do
+  let c = if cap < 1 then 1 else cap
+  Just bTags <- newBuffer c                   | Nothing => pure Nothing
+  Just bAux  <- newBuffer (prim__shl_Int c 2) | Nothing => pure Nothing
+  Just bOff  <- newBuffer (prim__shl_Int c 2) | Nothing => pure Nothing
+  Just bLen  <- newBuffer (prim__shl_Int c 2) | Nothing => pure Nothing
+  Just bSLC  <- newBuffer (prim__shl_Int c 3) | Nothing => pure Nothing
+  Just bELC  <- newBuffer (prim__shl_Int c 3) | Nothing => pure Nothing
+  pure (Just (bTags, bAux, bOff, bLen, bSLC, bELC))
+
+growTapeWriterIO : TapeWriter -> IO TapeWriter
+growTapeWriterIO w = do
+  let newCap = max 16 (w.wCap + w.wCap)
+  Just (ts, ax, bo, bl, sl, el) <- allocTapeColsIO newCap
+    | Nothing => pure w
+  if w.wCount > 0
+    then do
+      copyData w.wTags    0 w.wCount                  ts 0
+      copyData w.wAux     0 (prim__shl_Int w.wCount 2) ax 0
+      copyData w.wByteOff 0 (prim__shl_Int w.wCount 2) bo 0
+      copyData w.wByteLen 0 (prim__shl_Int w.wCount 2) bl 0
+      copyData w.wStartLC 0 (prim__shl_Int w.wCount 3) sl 0
+      copyData w.wEndLC   0 (prim__shl_Int w.wCount 3) el 0
+      pure (MkTapeWriter w.wCount newCap ts ax bo bl sl el)
+    else pure (MkTapeWriter w.wCount newCap ts ax bo bl sl el)
+
 ||| Concrete `IO` token append (zero `HasIO` dictionary overhead).
-export
+export %inline
 pushTapeTokIO : TapeWriter -> (tag : Bits8) -> (aux : Bits32) ->
                 (byteOff : Int) -> (byteLen : Int) ->
                 (startLC : Bits64) -> (endLC : Bits64) -> IO TapeWriter
 pushTapeTokIO w0 tag ax off len slc elc = do
-  w <- if w0.wCount + 3 >= w0.wCap then growTapeWriter w0 else pure w0
+  w <- if w0.wCount + 3 >= w0.wCap then growTapeWriterIO w0 else pure w0
   let i    = w.wCount
       off4 = prim__shl_Int i 2
       off8 = prim__shl_Int i 3
